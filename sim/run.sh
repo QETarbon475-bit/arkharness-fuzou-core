@@ -4,6 +4,12 @@
 #   base   复奏也用攻略原来的模型（econ-v0.3.1 + placement-v0.2.0）
 #   new    只把复奏的经济模型换成 AlphaArk 12 月 30 日发布的 econ-v0.4.0，它要的三项输入一起打开
 #   best   new，再加上开打前试打选站位（第 5～13 回合和第 15 回合）。单核 1 分多钟一局
+#   下面四个照 ArkHarness 联机时的配置（「AlphaArk 多指挥官」，指挥官复奏，自选带赤刃明霄陈和莫菲丝）：
+#   ark070 0.7.0 现在的样子：经济模型 econ-v0.3.0，站位 placement-v0.2.0，开打前不比较
+#   ark_v3 站位换成 Core 的 V3，开打前用 Core 自己的 rehearse 比较，首领回合按四人局的打法
+#   ark    ark_v3 再把经济模型换成 econ-v0.4.0，也就是 ../arkharness/ 里的安装包。看不到队友的场，和实机一样
+#   ark0   ark 不带自选，也就是装好安装包以后，再把游戏里的自选编队清空
+#          ArkHarness 里试打限时 5 秒，这里不限。单核约半分钟一局
 #   其他名字：只用你自己在环境变量里设的开关，见 说明.md
 # 要比较的两组必须用同样的起始种子和局数。结果在 <工作目录>/out/<方案>/
 set -euo pipefail
@@ -14,6 +20,12 @@ case $ARM in
   new)  export ECON_COOP_NETS=band_bonus=$W/weights/econ-v0.4.0 SH_POOL_FEAT=1 ECON_LAYER_FULL=1 ECON_NO_LINK=1 ;;
   best) export ECON_COOP_NETS=band_bonus=$W/weights/econ-v0.4.0 SH_POOL_FEAT=1 ECON_LAYER_FULL=1 ECON_NO_LINK=1 \
           X_NORM=16:16:2:4:6:2 X_NORM_FROM=5 X_LEAD=16:16:2:4:8:3 X_LEAD_LINEUP=2:4:8 X_LEAD_KNOW=mates ;;
+  ark070|ark_v3|ark) export X_DIY=char_1050_chen3,char_4152_morphs ;;&
+  ark0) export X_DIY=none ;;&
+  ark070|ark_v3) export ECON_COOP_NETS=band_bonus=$W/weights/econ-v0.3.0 ;;&
+  ark|ark0) export ECON_COOP_NETS=band_bonus=$W/weights/econ-v0.4.0 SH_POOL_FEAT=1 ECON_LAYER_FULL=1 ECON_NO_LINK=1 X_TEAM_BLIND=1 ;;&
+  ark|ark0|ark_v3) export X_SEAT0_NORMAL=$W/weights/formation-v3.genrs X_SEAT0_LEADER=$W/weights/formation-v3.genrs X_SOLO_VIEW=live \
+                X_SEAT0_REHEARSE=16:6 X_SEAT0_REHEARSE_LEADER=16:6 X_PREVIEW_SIDE=team ;;
 esac
 export ECON_VERSION=act3autochess@V3_1_2 SH_DATA_DIR=$D/data/stronghold-protocol/act3autochess-v3_1_2 SH_ECON_DIR=$D/training/econ \
   SH_TABLES=$D/engine/tables_v3_1_2.json SH_LOADOUT=$D/data/loadout_v3_1_2.json SH_DIY=$D/engine/diy_v3_1_2.json SH_SIMDATA=$D/data/simdata_v3_1_2_diy_p1.json \

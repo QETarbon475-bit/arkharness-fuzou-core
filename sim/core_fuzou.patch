@@ -1,3 +1,136 @@
+diff --git a/crates/act3/src/battle/preview.rs b/crates/act3/src/battle/preview.rs
+index a4fdf71..6d79d67 100644
+--- a/crates/act3/src/battle/preview.rs
++++ b/crates/act3/src/battle/preview.rs
+@@ -70,12 +70,15 @@ pub(crate) fn boss(
+     g: &mut Game, sim: &SimCtx, wave: &WaveJs, plan: &Plan, s: u32, hidden: bool, log: Option<&mut Vec<Record>>,
+ ) -> Option<[f64; 5]> {
+     if plan.is_empty() { return None; }
+-    let br = &sim.data.raw["game"]["bossRules"];
++    let br = super::spec::preview_rules(g, sim);
+     let lt = br["levelTime"].get(g.round.to_string()).and_then(|x| x.as_f64()).filter(|x| *x != 0.0 && !x.is_nan());
+     let after = lt.unwrap_or(br["overtimeAfterReal"].as_f64().unwrap());
+     let (ts, drain) = (boss_time_scale(br, g.d.is_solo()), br["overtimeDrainReal"].as_f64().unwrap());
+     let due = |gt: f64| { let over = gt / ts - after; if over >= 1.0 { over.floor() * drain } else { 0.0 } };
+-    let lp0 = crate::jsmath::max(1.0, g.lp);
++    let stand = super::spec::stand(g);
++    let pair = matches!(stand, super::spec::Stand::Pair | super::spec::Stand::Own | super::spec::Stand::OwnTeam);
++    // "team": the four seats pay for leaks and overtime together, and their life is taken to be like this seat's
++    let lp0 = crate::jsmath::max(1.0, g.lp) * if matches!(stand, super::spec::Stand::Team | super::spec::Stand::OwnTeam) { 4.0 } else if pair { 2.0 } else { 1.0 };
+     let mut spec = boss_candidate_opts(g, sim, wave, plan, hidden);
+     let pool_hp = spec["boss"]["poolHp"].as_f64().unwrap();
+     spec["seed"] = json!(s);
+@@ -93,7 +96,13 @@ pub(crate) fn boss(
+     let result = match &b.result { Some(r) => r.clone(), None => b.build_result() };
+     let pp = result.get("perPlayer").and_then(|x| x.get("ai_0")).cloned().unwrap_or(Value::Null);
+     let (h, m) = (hp(&b), b.shared_boss.as_ref().map(|p| p.max_hp()).unwrap_or(1.0));
+-    let row = [crate::jsmath::min(1.0, 1.0 - h / m), if h <= 0.0 { 1.0 } else { 0.0 }, crate::jsmath::round(t as f64 / b.dt.recip()), sum_obj(pp.get("layerGains")), sum_obj(pp.get("tempLayerGains"))];
++    let mut row = [crate::jsmath::min(1.0, 1.0 - h / m), if h <= 0.0 { 1.0 } else { 0.0 }, crate::jsmath::round(t as f64 / b.dt.recip()), sum_obj(pp.get("layerGains")), sum_obj(pp.get("tempLayerGains"))];
++    if matches!(stand, super::spec::Stand::Own | super::spec::Stand::OwnTeam) {
++        // the seat's own damage per second, in pools of one seat over the whole countdown
++        let own = pp.get("bossDamage").and_then(|x| x.as_f64()).unwrap_or(0.0);
++        row[0] = own / (m / 2.0) * after / (t as f64 * b.dt / ts).max(1.0);
++        row[1] = 0.0;
++    }
+     if let Some(log) = log { log.push(Record { r: g.round, kind: if hidden { "hidden" } else { "boss" }, seed: s, spec, ticks: t, reason: b.reason.clone(), per_player: pp }); }
+     Some(row)
+ }
+diff --git a/crates/act3/src/battle/spec.rs b/crates/act3/src/battle/spec.rs
+index 2a082f5..c5fe171 100644
+--- a/crates/act3/src/battle/spec.rs
++++ b/crates/act3/src/battle/spec.rs
+@@ -114,10 +114,43 @@ pub(super) fn live_boss_opts(g: &mut Game, sim: &SimCtx, hidden: bool, team_lp:
+     boss_spec(g, sim, hidden, BossField::Live { team_lp, normal20 })
+ }
+ 
++/// X_PREVIEW_SIDE=1 (scratch experiment, not part of ArkGuardRL-Core): rehearse a pair's leader round on the half of the map the seat will stand
++/// on. Without it a seat of the right half rehearses as if it stood on the left one. The halves are mirror images, but the leader's way is not
++/// mirrored, so it comes at the seat from the other end. In live play the half is what the screen showed (deployField "bossRight").
++/// X_PREVIEW_SIDE=pair: also a copy of the seat on the other half, and the leader's HP of two seats. X_PREVIEW_SIDE=own: the same battle, judged by
++/// the seat's own damage per second. X_PREVIEW_SIDE=solo: a co-op leader round as Core 0.5.2 rehearses it in live play, on the left half with the
++/// pool, clock and countdown of 单人规程 20 (X_SOLO_RULES=<file>).
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) enum Stand { Solo, Left, Side, Team, Pair, Own, OwnTeam }
++impl Stand {
++    pub(crate) fn of(s: &str) -> Stand { match s { "side" | "1" => Stand::Side, "team" => Stand::Team, "pair" => Stand::Pair, "own" => Stand::Own, "ownteam" => Stand::OwnTeam, "solo" => Stand::Solo, "left" | "0" | "" => Stand::Left, x => panic!("X_PREVIEW_SIDE={x}") } }
++}
++thread_local! { static HALF: std::cell::Cell<Option<Stand>> = const { std::cell::Cell::new(None) }; }
++/// Whatever X_PREVIEW_SIDE says, for this thread; None: as X_PREVIEW_SIDE says.
++pub(crate) fn force_half(on: Option<Stand>) { HALF.with(|h| h.set(on)); }
++pub(crate) fn stand(g: &Game) -> Stand {
++    static ON: std::sync::OnceLock<Stand> = std::sync::OnceLock::new();
++    if g.d.is_solo() { return Stand::Left; }
++    HALF.with(|h| h.get()).unwrap_or(*ON.get_or_init(|| Stand::of(std::env::var("X_PREVIEW_SIDE").as_deref().unwrap_or(""))))
++}
++/// The leader rules a rehearsal goes by.
++pub(crate) fn preview_rules<'a>(g: &Game, sim: &'a SimCtx) -> &'a Value {
++    static SOLO: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
++        let p = std::env::var("X_SOLO_RULES").expect("X_PREVIEW_SIDE=solo needs X_SOLO_RULES");
++        serde_json::from_str(&std::fs::read_to_string(p).expect("X_SOLO_RULES")).expect("X_SOLO_RULES")
++    });
++    if stand(g) == Stand::Solo { &SOLO } else { &sim.data.raw["game"]["bossRules"] }
++}
++fn preview_half(g: &Game) -> Option<(&'static str, i64)> {
++    if matches!(stand(g), Stand::Left | Stand::Solo) { return None; }
++    let half = g.coop_boss_side.or_else(|| g.live.as_ref().filter(|v| v.right_half).map(|_| ("R", 8)));
++    if matches!(stand(g), Stand::Side | Stand::Team) { half } else { half.or(Some(("L", 0))) }
++}
++
+ fn boss_spec(g: &mut Game, sim: &SimCtx, hidden: bool, field: BossField) -> (Value, u32, f64) {
+     let kind = if hidden { "hidden" } else { "boss" };
+     let bid = if hidden { g.setup.hidden_boss_id.clone() } else { g.boss_id.clone() }.unwrap_or_default();
+-    let br = &sim.data.raw["game"]["bossRules"];
++    let br = if matches!(field, BossField::Preview { .. }) { preview_rules(g, sim) } else { &sim.data.raw["game"]["bossRules"] };
+     let hp = br["poolHp"][&bid].as_f64().unwrap();
+     let live_wave;
+     let wave = match field {
+@@ -127,15 +160,24 @@ fn boss_spec(g: &mut Game, sim: &SimCtx, hidden: bool, field: BossField) -> (Val
+             &live_wave
+         }
+     };
+-    let spawns = boss_field_spawns(g.d, g.round, wave, &g.bounties, "ai_0");
++    let half = if matches!(field, BossField::Preview { .. }) { preview_half(g) } else { None };
++    let spawns = match half {
++        Some((side, _)) => crate::waves::field::with_bounties_side(g.d, g.round, wave, &g.bounties, "ai_0", Some(side)),
++        None => boss_field_spawns(g.d, g.round, wave, &g.bounties, "ai_0"),
++    };
+     let mut spawns = sanitize_spawns(g.d, spawns, None);
+     let (mut input, seed, field_id, hp, mut scale) = match field {
+         BossField::Preview { plan, .. } => {
+             let mut input = preview_input(g, &sim.seat, plan);
++            if let Some((side, offset)) = half {
++                input["side"] = json!(side);
++                input["colOffset"] = json!(offset);
++            }
+             input["lpForBoss"] = jn(crate::jsmath::max(0.0, g.lp));
+             let scale = boss_flag_scale(g.d, g.round);
+             let seed = crate::rng::derive_seed(0xA11CE, &format!("fa:{}:0", g.round));
+-            (input, seed, "rb:ai_0", crate::realfix::pool_extra(hp, 1).unwrap_or(hp), scale)
++            let hp = if matches!(stand(g), Stand::Pair | Stand::Own | Stand::OwnTeam) { crate::realfix::pool_extra(hp, 2).unwrap_or(2.0 * hp) } else { crate::realfix::pool_extra(hp, 1).unwrap_or(hp) };
++            (input, seed, "rb:ai_0", hp, scale)
+         }
+         BossField::Live { team_lp, normal20 } => {
+             let hp = crate::jsmath::max(1.0, hp);
+@@ -178,7 +220,18 @@ fn boss_spec(g: &mut Game, sim: &SimCtx, hidden: bool, field: BossField) -> (Val
+     spec["stageId"] = json!(g.stage_id);
+     spec["rect"] = json!({ "r0": 0, "r1": 5, "c0": 0, "c1": 20 });
+     spec["timeLimit"] = Value::Null;
+-    spec["players"] = Value::Array(vec![input]);
++    let twin = half.filter(|_| preview && matches!(stand(g), Stand::Pair | Stand::Own | Stand::OwnTeam)).map(|(side, _)| {
++        let mut t = input.clone();
++        t["playerId"] = json!("ai_1"); t["seat"] = json!(1);
++        t["side"] = json!(if side == "R" { "L" } else { "R" }); t["colOffset"] = json!(if side == "R" { 0 } else { 8 });
++        t
++    });
++    spec["players"] = Value::Array(match twin {
++        // the simulator takes the left seat first, as a match does
++        Some(t) if half.is_some_and(|x| x.0 == "R") => vec![t, input],
++        Some(t) => vec![input, t],
++        None => vec![input],
++    });
+     spec["spawns"] = Value::Array(spawns);
+     spec["routes"] = wave.routes.clone();
+     let pool = || json!({ "poolHp": jn(hp), "poolMax": jn(hp) });
 diff --git a/crates/act3/src/board.rs b/crates/act3/src/board.rs
 index 54b1337..fdecc90 100644
 --- a/crates/act3/src/board.rs
@@ -19,10 +152,10 @@ index 54b1337..fdecc90 100644
  }
  
 diff --git a/crates/act3/src/coop.rs b/crates/act3/src/coop.rs
-index c7ec6ad..6f00316 100644
+index c7ec6ad..5a66c40 100644
 --- a/crates/act3/src/coop.rs
 +++ b/crates/act3/src/coop.rs
-@@ -36,6 +36,15 @@ use serde_json::{json, Map, Value};
+@@ -36,6 +36,17 @@ use serde_json::{json, Map, Value};
  use std::rc::Rc;
  
  mod layout;
@@ -33,12 +166,30 @@ index c7ec6ad..6f00316 100644
 +mod rules;
 +mod survey;
 +mod drop;
++mod who;
++mod trace;
 +mod gear;
 +mod seat_gen;
  pub use layout::{run_coop_with_placement, CoopPlacement};
  use layout::SeatPlacement;
  
-@@ -725,7 +734,11 @@ struct BossOut { victory: bool, share: f64,
+@@ -364,10 +375,13 @@ impl Acting {
+     fn new(i: usize, nets: &[Option<std::sync::Arc<crate::econ::attn::AttnNet>>; SEATS], snaps: &[SeatSnap], eps: &[f64; SEATS]) -> Acting {
+         crate::env::set_net_override(nets[i].clone());
+         crate::env::set_rand_eps(eps[i]);
+-        team::set(Some(std::sync::Arc::new(team::assemble(snaps, i))));
++        crate::env::set_temper(habit::temper(i));
++        // X_TEAM_BLIND=1: 复奏's net plays without seeing its teammates, as a live client that does not read their boards
++        static BLIND: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("X_TEAM_BLIND").ok().as_deref() == Some("1"));
++        team::set((i > 0 || !*BLIND).then(|| std::sync::Arc::new(team::assemble(snaps, i))));
+         Acting
+     }
+-    fn clear() { crate::env::set_net_override(None); crate::env::set_rand_eps(0.0); team::set(None); }
++    fn clear() { crate::env::set_net_override(None); crate::env::set_rand_eps(0.0); crate::env::set_temper(1.0); team::set(None); }
+ }
+ impl Drop for Acting { fn drop(&mut self) { Acting::clear(); } }
+ 
+@@ -725,7 +739,11 @@ struct BossOut { victory: bool, share: f64,
      pool: f64,
      /// the kill: seconds of the in-game boss countdown when the pool emptied (ticks × field dt / combatTimeScale, as the solo time bonus)
      /// and the share of the countdown (levelTime[round], else overtimeAfterReal) still left then, 0 past it; None without a kill
@@ -51,7 +202,7 @@ index c7ec6ad..6f00316 100644
  
  fn assign_boss_fields(c: &mut Coop, pairs: &[Vec<usize>], round: i64, bid: &str) {
      for pair in pairs {
-@@ -742,6 +755,10 @@ fn assign_boss_fields(c: &mut Coop, pairs: &[Vec<usize>], round: i64, bid: &str)
+@@ -742,6 +760,10 @@ fn assign_boss_fields(c: &mut Coop, pairs: &[Vec<usize>], round: i64, bid: &str)
  /// pool and the team LP (enemyLeak / lpLoss, the overtime drain from bossOvertimeAfterReal — a team with AI seats), stepped
  /// in lockstep (FieldRunner) → _finishFinal for every seat → _syncTeamLp
  fn run_boss_round(c: &mut Coop, sim: &SimCtx, pairs: &[Vec<usize>], hidden: bool, team_lp: &mut f64, lp_at_final: &[f64; SEATS]) -> BossOut {
@@ -62,7 +213,17 @@ index c7ec6ad..6f00316 100644
      let d = c.seats[0].d;
      let round = c.seats[0].round;
      let kind = if hidden { "hidden" } else { "boss" };
-@@ -814,12 +831,19 @@ fn run_boss_round(c: &mut Coop, sim: &SimCtx, pairs: &[Vec<usize>], hidden: bool
+@@ -755,6 +777,9 @@ fn run_boss_round(c: &mut Coop, sim: &SimCtx, pairs: &[Vec<usize>], hidden: bool
+     // SH_REAL_FIXES=poolextra: the real start pool, one single pool's 1 % above n × single (2026-12-18)
+     let max_hp = br["poolHp"].get(&bid).and_then(|x| x.as_f64()).and_then(|s| crate::realfix::pool_extra(s, n_alive)).unwrap_or(max_hp);
+     let max_hp = crate::jsmath::max(1.0, max_hp);
++    // X_LEAD_PHASES: a field alone against its half of the leader's HP. The shares below stay those of the whole.
++    let whole_hp = max_hp;
++    let max_hp = if stop.is_some_and(|x| x.1 <= 0.0) { max_hp / 2.0 } else { max_hp };
+     let mut fields: Vec<(crate::sim::Battle, Vec<usize>)> = vec![];
+     let team = Rc::new(std::cell::Cell::new(*team_lp));
+     let loss = { let team = team.clone(); Rc::new(move |n: f64| { if team.get().is_nan() || !n.is_finite() || !(n > 0.0) { return; } team.set(crate::jsmath::max(0.0, team.get() - n)); }) };
+@@ -814,16 +839,23 @@ fn run_boss_round(c: &mut Coop, sim: &SimCtx, pairs: &[Vec<usize>], hidden: bool
          if due > applied { let dd = due - applied; applied = due; loss(dd); }
          if team.get() <= 0.0 && pool > 0.0 { for (b, _) in fields.iter_mut() { if !b.finished { b.force_end("forced"); } } break; }
          if fields.iter().all(|(b, _)| b.finished) { break; }
@@ -77,12 +238,17 @@ index c7ec6ad..6f00316 100644
      for (b, g) in fields.iter() {
 +        for x in &b.leader_tally {
 +            let u = &b.units[x.0];
-+            if let Some(i) = u.owner_id.as_deref().and_then(seat_of) { units.push((i, u.uid.map(|v| v as u32), u.def_id.to_string(), x.1 / max_hp, x.2 as usize)); }
++            if let Some(i) = u.owner_id.as_deref().and_then(seat_of) { units.push((i, u.uid.map(|v| v as u32), u.def_id.to_string(), x.1 / whole_hp, x.2 as usize)); }
 +        }
          for &i in g {
              let pp = b.result.as_ref().and_then(|r| r.get("perPlayer")).and_then(|x| x.get(pid(i))).cloned().unwrap_or(Value::Null);
              let bd = pp.get("bossDamage").and_then(|x| x.as_f64()).unwrap_or(0.0);
-@@ -831,7 +855,7 @@ fn run_boss_round(c: &mut Coop, sim: &SimCtx, pairs: &[Vec<usize>], hidden: bool
+-            dmg[i] = if bd.is_finite() { crate::jsmath::max(0.0, bd) / max_hp } else { 0.0 };
++            dmg[i] = if bd.is_finite() { crate::jsmath::max(0.0, bd) / whole_hp } else { 0.0 };
+             c.take(i);
+             crate::game::settlement::finish_final_seat(&mut c.seats[i], victory, &pp);
+         }
+@@ -831,7 +863,7 @@ fn run_boss_round(c: &mut Coop, sim: &SimCtx, pairs: &[Vec<usize>], hidden: bool
      sync_team_lp(c, *team_lp, lp_at_final);
      let lt = br["levelTime"].get(round.to_string()).and_then(|x| x.as_f64()).filter(|x| *x != 0.0 && !x.is_nan()).unwrap_or(start_real);
      let kill = kill_tick.filter(|_| victory).map(|t| { let sec = t as f64 * dt / scale; (crate::jsmath::fixed_num(sec, 2), crate::jsmath::fixed_num(crate::jsmath::max(0.0, 1.0 - sec / lt), 4)) });
@@ -91,7 +257,7 @@ index c7ec6ad..6f00316 100644
  }
  
  /// _syncTeamLp: the team LP shown per seat in proportion to each seat's LP at the Final Assault (largest remainders, ties by
-@@ -852,6 +876,13 @@ fn sync_team_lp(c: &mut Coop, team_lp: f64, at: &[f64; SEATS]) {
+@@ -852,6 +884,13 @@ fn sync_team_lp(c: &mut Coop, team_lp: f64, at: &[f64; SEATS]) {
      for (i, n, _) in rows { c.seats[i].lp = n; }
  }
  
@@ -105,7 +271,7 @@ index c7ec6ad..6f00316 100644
  fn active_layers(g: &Game) -> f64 { g.bonds.iter().flatten().filter(|s| s.active).map(|s| s.layers).sum() }
  
  fn boss4_on() -> bool { static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *C.get_or_init(|| std::env::var("SH_COOP_BOSS4").map(|v| v == "1").unwrap_or(false)) }
-@@ -903,12 +934,15 @@ fn prep_step(
+@@ -903,12 +942,15 @@ fn prep_step(
      bans_on: bool,
      diy_obs: bool,
      obs_dim: usize,
@@ -122,7 +288,7 @@ index c7ec6ad..6f00316 100644
      let k = if phase == "card" && cands.len() == 1 {
          0
      } else {
-@@ -918,6 +952,11 @@ fn prep_step(
+@@ -918,6 +960,12 @@ fn prep_step(
              sr.phi, &mut sr.tr, &mut sr.dec_n, None,
          )
      };
@@ -131,10 +297,11 @@ index c7ec6ad..6f00316 100644
 +        None => k,
 +    };
 +    let k = if ruled { habit::must(g, &cands).unwrap_or(k) } else { k };
++    if ruled { trace::note(g, &cands[k].act); }
      match prep.apply(g, sh, &mut sr.st, &mut sr.last, phase, &cands[k].act) {
          // At the step limit, a seat that just picked a draft leaves on its next
          // turn. Removing it now would change the next shuffle for other seats.
-@@ -957,7 +996,9 @@ pub fn run_coop_dup(sh: &Shared, cfg: &Cfg, seed: u32, rot: Option<usize>) -> Ve
+@@ -957,7 +1005,9 @@ pub fn run_coop_dup(sh: &Shared, cfg: &Cfg, seed: u32, rot: Option<usize>) -> Ve
  /// The capture only clones; the match is the same with or without it.
  pub fn run_coop_cap<'d>(sh: &'d Shared, cfg: &Cfg, seed: u32, capture: Option<CapFn<'_, 'd>>) -> Vec<GameOut> { run_legacy(sh, cfg, seed, capture, None) }
  fn run_legacy<'d>(sh: &'d Shared, cfg: &Cfg, seed: u32, capture: Option<CapFn<'_, 'd>>, dup: Option<usize>) -> Vec<GameOut> {
@@ -145,7 +312,15 @@ index c7ec6ad..6f00316 100644
          .expect("legacy placement failures are recorded in picks")
  }
  
-@@ -1046,6 +1087,11 @@ fn run_coop_ex<'d>(sh: &'d Shared, cfg: &Cfg, seed: u32, mut capture: Option<Cap
+@@ -1025,6 +1075,7 @@ fn run_coop_ex<'d>(sh: &'d Shared, cfg: &Cfg, seed: u32, mut capture: Option<Cap
+                     let ctx = g.cctx(&sh.tabs);
+                     let k = decide(g, sh, cfg, &ctx, "diy", &cands, &mut sr.ec, &sr.st, None, bans_on, diy_obs, Some(&bst), obs_dim, &mut sr.fwd, &mut sr.rs, &mut sr.steps, sr.phi, &mut sr.tr, &mut sr.dec_n, None);
+                     nsteps.push(cands.len());
++                    let k = habit::bring(i, tab, &cands).unwrap_or(k);
+                     let (ti, ci) = match cands[k].act { Act::Diy(ti, ci) => (ti, ci), _ => break };
+                     let si = bst.picks.iter().filter(|p| p.tier == tier).count();
+                     let t = &tab.tiers[ti];
+@@ -1046,6 +1097,11 @@ fn run_coop_ex<'d>(sh: &'d Shared, cfg: &Cfg, seed: u32, mut capture: Option<Cap
      let mut pairs_log: Vec<Value> = vec![];
      let (mut unite_n, mut lp_saved) = (0i64, [0.0f64; SEATS]);   // 联防 fields this match, the LP 联防 saved each seat
      let mut prep_seq: Vec<Value> = vec![];
@@ -157,7 +332,7 @@ index c7ec6ad..6f00316 100644
      for r in 1..=last_round {
          let alive = c.alive();
          if alive.is_empty() { outcome = Some((false, false, false)); break; }
-@@ -1104,17 +1150,46 @@ fn run_coop_ex<'d>(sh: &'d Shared, cfg: &Cfg, seed: u32, mut capture: Option<Cap
+@@ -1104,17 +1160,54 @@ fn run_coop_ex<'d>(sh: &'d Shared, cfg: &Cfg, seed: u32, mut capture: Option<Cap
          // round-start snapshot: the others' moves in this prep are not in it) are handed over before every single decision
          for &i in &alive { let g = c.take(i); prep_begin(g, sh, &mut runs[i], r); }
          let mut preps: [Prep; SEATS] = std::array::from_fn(|_| Prep::default());
@@ -191,12 +366,20 @@ index c7ec6ad..6f00316 100644
 +            let f = lead::Field { pairs: &pairs, hidden: true, team_lp, at: lp_at_final };
 +            for &i in &alive { if lead::wanted_seat(i) { let v = drop::test(&mut c, i, seed, &sim, &f); tests[i].push(v); } }
 +        }
++        if who::battles() > 0 && boss_round && r != d.boss_round() {
++            let f = lead::Field { pairs: &pairs, hidden: true, team_lp, at: lp_at_final };
++            for &i in &alive { if lead::wanted_seat(i) { let v = who::test(&mut c, i, seed, &sim, &f, cfg.gen.as_ref()); tests[i].push(v); } }
++        }
 +        if survey::cfg().is_some() && boss_round && r != d.boss_round() {
 +            let f = lead::Field { pairs: &pairs, hidden: true, team_lp, at: lp_at_final };
 +            for &i in &alive { if lead::wanted_seat(i) { let v = survey::leader(&mut c, i, seed, &sim, &f, cfg.gen.as_ref()); tests[i].push(v); } }
 +        }
 +        if let (false, Some(nc)) = (boss_round, norm::cfg()) {
 +            for &i in &alive { if norm::wanted(i, r) { if let Some(v) = norm::search(c.take(i), i, seed, &sim, cfg.gen.as_ref(), nc) { norms[i].push(v); } } }
++        }
++        if boss_round && r != d.boss_round() {
++            let f = lead::Field { pairs: &pairs, hidden: true, team_lp, at: lp_at_final };
++            for &i in &alive { if lead::wanted_seat(i) { if let Some(v) = lead::compare(&mut c, i, seed, &sim, &f, cfg.gen.as_ref()) { tests[i].push(json!({ "kind": "arms", "arms": v })); } } }
 +        }
 +        if let (true, Some(lc)) = (boss_round, lead::cfg()) {
 +            let f = lead::Field { pairs: &pairs, hidden: r != d.boss_round(), team_lp, at: lp_at_final };
@@ -205,11 +388,11 @@ index c7ec6ad..6f00316 100644
          // the capture (normal rounds): every seat just before its prep end, with the shared match state as it holds it then
          let cap_on = capture.is_some() && !boss_round;
          let mut cap_prep: Vec<Option<Game<'d>>> = (0..SEATS).map(|_| None).collect();
-@@ -1214,6 +1289,7 @@ fn run_coop_ex<'d>(sh: &'d Shared, cfg: &Cfg, seed: u32, mut capture: Option<Cap
+@@ -1214,6 +1307,7 @@ fn run_coop_ex<'d>(sh: &'d Shared, cfg: &Cfg, seed: u32, mut capture: Option<Cap
                  "faSec": fa.as_ref().and_then(|x| x.kill).map(|k| jn(k.0)).unwrap_or(Value::Null), "faRem": fa.as_ref().and_then(|x| x.kill).map(|k| jn(k.1)).unwrap_or(Value::Null),
                  "hcSec": hc.as_ref().and_then(|x| x.kill).map(|k| jn(k.0)).unwrap_or(Value::Null), "hcRem": hc.as_ref().and_then(|x| x.kill).map(|k| jn(k.1)).unwrap_or(Value::Null),
                  "hcHp": jn(hc.as_ref().map(|x| (x.dmg[i] * x.pool).round()).unwrap_or(0.0)), "hcPool": hc.as_ref().map(|x| jn(x.pool)).unwrap_or(Value::Null),
-+                "hcDur": hc.as_ref().map(|x| jn(crate::jsmath::fixed_num(x.sec, 2))).unwrap_or(Value::Null), "faDur": fa.as_ref().map(|x| jn(crate::jsmath::fixed_num(x.sec, 2))).unwrap_or(Value::Null), "lead": std::mem::take(&mut leads[i]), "norm": std::mem::take(&mut norms[i]), "tests": std::mem::take(&mut tests[i]), "gear": std::mem::take(&mut gears[i]), "look": std::mem::take(&mut looks[i]), "leth": habit::lethania(&c.seats[i]), "hcUnits": hc.as_ref().map(|x| unit_rows(&x.units, i, 1.0)).unwrap_or(Value::Null),
++                "hcDur": hc.as_ref().map(|x| jn(crate::jsmath::fixed_num(x.sec, 2))).unwrap_or(Value::Null), "faDur": fa.as_ref().map(|x| jn(crate::jsmath::fixed_num(x.sec, 2))).unwrap_or(Value::Null), "lead": std::mem::take(&mut leads[i]), "norm": std::mem::take(&mut norms[i]), "tests": std::mem::take(&mut tests[i]), "gear": std::mem::take(&mut gears[i]), "look": std::mem::take(&mut looks[i]), "trace": if trace::on() && lead::wanted_seat(i) { trace::take() } else { Value::Null }, "leth": habit::lethania(&c.seats[i]), "hcUnits": hc.as_ref().map(|x| unit_rows(&x.units, i, 1.0)).unwrap_or(Value::Null),
                  "uniteN": unite_n, "lpSaved": jn(lp_saved[i]) } });
          let o = v.as_object_mut().unwrap();
          if !sr.auto_sold.is_empty() { o.insert("autoSell".into(), json!(sr.auto_sold)); }
@@ -352,20 +535,29 @@ index 0000000..06b09b8
 +}
 diff --git a/crates/act3/src/coop/habit.rs b/crates/act3/src/coop/habit.rs
 new file mode 100644
-index 0000000..b7e40d4
+index 0000000..2aaa7a4
 --- /dev/null
 +++ b/crates/act3/src/coop/habit.rs
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,117 @@
 +//! Scratch experiment, not part of ArkGuardRL-Core. One plain rule laid over the net's economy decisions of the seats of X_LEAD_SEATS
 +//! (default 0), to hold a rule a person could follow against the same net without it. All unset: nothing here runs.
 +//! X_LEVEL=<level>:<round>[,…]: from that round on the shop is levelled as soon as it can be paid for, until it has that level.
 +//! X_LEVEL_IF=on | off: only in matches where 莱塔尼亚 can be played (on) or is banned (off). X_NOBUY=<operator id>[,…] (chess_char_…_a):
-+//! these operators are not bought in the shop.
++//! these operators are not bought in the shop. X_TEMP=<temperature>: the net's logits are divided by it before an action is drawn (1 as
++//! trained, 0 always the best one, which is how ArkHarness plays). X_DIY=none | <character id>[,…]: whom the seat brings as its own picks
++//! (ArkHarness always brings char_1050_chen3,char_4152_morphs).
++//! X_HUNT=<operator id>:<copies>:<round>[,…]: from that round on every copy of the operator that is offered (in the shop when it can be paid for,
++//! or among the rewards) is taken until the seat has so many, an elite counting as the copies it was made of, and none is sold before.
++//! The seat's own picks are chess_char_5_diy1_a and chess_char_5_diy2_a, in the order of X_DIY (a banned one takes no slot).
++//! X_HUNT_FIELD=1 | 2: a hunted operator is fielded as soon as it is owned (1), or only its elite (2), and stays there. On a full board the
++//! operator of the lowest tier that is no elite and wears least makes room.
++//! X_KEEP=<round>[:<tier>]: from that round on no elite and no operator of that tier or above (default 5) is sold, so the line-up search
++//! (X_LEAD_LINEUP) can still field it.
 +use super::*;
 +use crate::econ::cands::{Act, Cand};
 +use std::sync::OnceLock;
 +
-+struct Habit { level: Vec<(i64, i64)>, only: Option<bool>, nobuy: Vec<String> }
++struct Habit { level: Vec<(i64, i64)>, only: Option<bool>, nobuy: Vec<String>, hunt: Vec<(String, i64, i64)>, field: i64, keep: Option<(i64, i64)> }
 +fn cfg() -> Option<&'static Habit> {
 +    static C: OnceLock<Option<Habit>> = OnceLock::new();
 +    C.get_or_init(|| {
@@ -373,15 +565,62 @@ index 0000000..b7e40d4
 +        let level: Vec<(i64, i64)> = get("X_LEVEL").map(|s| s.split(',').map(|x| { let (a, b) = x.split_once(':').expect("X_LEVEL=<level>:<round>"); (a.trim().parse().unwrap(), b.trim().parse().unwrap()) }).collect()).unwrap_or_default();
 +        let only = get("X_LEVEL_IF").map(|s| match s.as_str() { "on" => true, "off" => false, _ => panic!("X_LEVEL_IF=on|off") });
 +        let nobuy: Vec<String> = get("X_NOBUY").map(|s| s.split(',').map(|x| x.trim().to_string()).collect()).unwrap_or_default();
-+        if level.is_empty() && nobuy.is_empty() { None } else { Some(Habit { level, only, nobuy }) }
++        let hunt: Vec<(String, i64, i64)> = get("X_HUNT").map(|s| s.split(',').map(|h| { let v: Vec<&str> = h.split(':').collect(); assert_eq!(v.len(), 3, "X_HUNT=<operator>:<copies>:<round>"); (v[0].trim().to_string(), v[1].trim().parse().unwrap(), v[2].trim().parse().unwrap()) }).collect()).unwrap_or_default();
++        let field = get("X_HUNT_FIELD").map(|s| s.trim().parse().expect("X_HUNT_FIELD")).unwrap_or(0);
++        let keep = get("X_KEEP").map(|s| { let mut v = s.split(':').map(|x| x.trim().parse::<i64>().expect("X_KEEP=<round>[:<tier>]")); (v.next().unwrap(), v.next().unwrap_or(5)) });
++        if level.is_empty() && nobuy.is_empty() && hunt.is_empty() && keep.is_none() { None } else { Some(Habit { level, only, nobuy, hunt, field, keep }) }
 +    }).as_ref()
 +}
 +/// 莱塔尼亚 can be played in this match: 艾雅法拉 (chess_char_4_02_a) is not off
 +pub(super) fn lethania(g: &Game) -> bool { g.d.cid("chess_char_4_02_a").is_some_and(|c| !g.banned_chess.contains(&c)) }
 +
++type CId = crate::data::CId;
++fn copies(g: &Game, base: CId) -> i64 {
++    let of = |p: &Piece| if p.kind == Kind::Chess && g.d.base_chess(p.id) == base { if g.d.ch(p.id).is_golden { g.d.golden_copies() as i64 } else { 1 } } else { 0 };
++    g.board.v.iter().map(|x| of(&x.1)).sum::<i64>() + g.hand.iter().chain(g.temp.iter()).flatten().map(of).sum::<i64>()
++}
++/// the operators of X_HUNT whose round has come
++fn after(g: &Game, h: &Habit) -> Vec<(CId, i64)> {
++    h.hunt.iter().filter(|x| g.round >= x.2).filter_map(|x| g.d.cid(&x.0).map(|b| (b, x.1))).filter(|x| !g.banned_chess.contains(&x.0)).collect()
++}
++/// those the seat has too few of
++fn hunted(g: &Game, h: &Habit) -> Vec<CId> { after(g, h).into_iter().filter(|x| copies(g, x.0) < x.1).map(|x| x.0).collect() }
++/// X_HUNT_FIELD: the next step to have a hunted operator on the board
++fn field(g: &Game, h: &Habit, cands: &[Cand]) -> Option<usize> {
++    if h.field == 0 { return None; }
++    let mine = after(g, h);
++    for &(base, _) in &mine {
++        let form = |p: &Piece| (p.kind == Kind::Chess && g.d.base_chess(p.id) == base).then(|| g.d.ch(p.id).is_golden);
++        let on = g.board.v.iter().filter_map(|x| form(&x.1)).max();
++        let Some((up, gold)) = g.hand.iter().flatten().filter_map(|p| form(p).map(|x| (p.uid, x))).max_by_key(|x| x.1) else { continue };
++        if on >= Some(gold) || (h.field == 2 && !gold) { continue; }
++        if let Some(k) = cands.iter().position(|c| c.act == Act::Field(up)) { return Some(k); }
++        // no room: the plain one leaves for its own elite, else the operator that looks worth least
++        let worth = |p: &Piece| (g.d.base_chess(p.id) != base, g.d.ch(p.id).is_golden, g.d.chess_tier(g.d.base_chess(p.id)), p.items.len(), p.uid);
++        let k = cands.iter().enumerate().filter_map(|(k, c)| match c.act { Act::Bench(u) => g.piece(u).map(|p| (k, p)), _ => None })
++            .filter(|x| g.d.base_chess(x.1.id) == base || !mine.iter().any(|m| m.0 == g.d.base_chess(x.1.id)))
++            .min_by_key(|x| worth(x.1)).map(|x| x.0);
++        if k.is_some() && g.deploy_count() >= g.deploy_cap() { return k; }
++    }
++    None
++}
 +/// the candidates without what the rule forbids
 +pub(super) fn drop(g: &Game, cands: &mut Vec<Cand>) {
 +    let Some(h) = cfg() else { return };
++    let short = hunted(g, h);
++    if !short.is_empty() {
++        cands.retain(|c| !matches!(c.act, Act::Sell(u) if g.piece(u).is_some_and(|p| p.kind == Kind::Chess && short.contains(&g.d.base_chess(p.id)))));
++    }
++    if h.field > 0 {
++        let mine: Vec<CId> = after(g, h).into_iter().map(|x| x.0).collect();
++        let on = |u: u32| g.board.v.iter().any(|x| x.1.uid == u && x.1.kind == Kind::Chess && mine.contains(&g.d.base_chess(x.1.id)) && (h.field == 1 || g.d.ch(x.1.id).is_golden));
++        // an elite in the hand may still take the place of the plain one: `field` asks for it by itself
++        let waits = |u: u32| g.piece(u).is_some_and(|p| g.hand.iter().flatten().any(|q| q.kind == Kind::Chess && g.d.base_chess(q.id) == g.d.base_chess(p.id) && g.d.ch(q.id).is_golden && !g.d.ch(p.id).is_golden));
++        cands.retain(|c| !matches!(c.act, Act::Sell(u) | Act::Bench(u) if on(u) && !waits(u)));
++    }
++    if let Some((_, tier)) = h.keep.filter(|k| g.round >= k.0) {
++        cands.retain(|c| !matches!(c.act, Act::Sell(u) if g.piece(u).is_some_and(|p| p.kind == Kind::Chess && (g.d.ch(p.id).is_golden || g.d.chess_tier(g.d.base_chess(p.id)) >= tier))));
++    }
 +    if h.nobuy.is_empty() { return; }
 +    cands.retain(|c| match c.act {
 +        Act::Buy(i) => g.shop.slots.get(i).and_then(|s| s.as_ref()).filter(|s| matches!(s.kind, Kind::Chess)).map(|s| !h.nobuy.contains(&g.d.ch(g.d.base_chess(s.id)).id)).unwrap_or(true),
@@ -391,9 +630,31 @@ index 0000000..b7e40d4
 +/// the candidate the rule asks for now
 +pub(super) fn must(g: &Game, cands: &[Cand]) -> Option<usize> {
 +    let h = cfg()?;
++    let short = hunted(g, h);
++    if !short.is_empty() {
++        let k = cands.iter().position(|c| match c.act {
++            Act::Buy(i) => g.shop.slots.get(i).and_then(|s| s.as_ref()).is_some_and(|s| s.kind == Kind::Chess && short.contains(&g.d.base_chess(s.id))),
++            Act::Offer(i) => g.offers.first().and_then(|o| o.slots.get(i)).is_some_and(|s| s.kind == Kind::Chess && short.contains(&g.d.base_chess(s.id))),
++            _ => false,
++        });
++        if k.is_some() { return k; }
++    }
++    if let Some(k) = field(g, h, cands) { return Some(k); }
 +    if !h.level.iter().any(|x| g.shop.level < x.0 && g.round >= x.1) { return None; }
 +    if h.only.is_some_and(|x| x != lethania(g)) { return None; }
 +    cands.iter().position(|c| c.act == Act::Level)
++}
++/// the temperature of seat `i`'s economy decisions
++pub(super) fn temper(i: usize) -> f32 {
++    static T: OnceLock<Option<f32>> = OnceLock::new();
++    T.get_or_init(|| std::env::var("X_TEMP").ok().filter(|s| !s.is_empty()).map(|s| s.parse().expect("X_TEMP"))).filter(|_| lead::wanted_seat(i)).unwrap_or(1.0)
++}
++/// the next pick X_DIY asks for, or no more picks once all are made or cannot be
++pub(super) fn bring(i: usize, tab: &crate::diy::DiyTable, cands: &[Cand]) -> Option<usize> {
++    static D: OnceLock<Option<String>> = OnceLock::new();
++    let want = D.get_or_init(|| std::env::var("X_DIY").ok().filter(|s| !s.is_empty())).as_ref().filter(|_| lead::wanted_seat(i))?;
++    want.split(',').find_map(|w| cands.iter().position(|c| matches!(c.act, Act::Diy(ti, ci) if tab.tiers[ti].cands[ci].char_id == w.trim())))
++        .or_else(|| cands.iter().position(|c| c.act == Act::DiyStop))
 +}
 diff --git a/crates/act3/src/coop/layout.rs b/crates/act3/src/coop/layout.rs
 index bb17c1a..d0d47cc 100644
@@ -411,10 +672,10 @@ index bb17c1a..d0d47cc 100644
              CoopPlacement::Builtin => true,
 diff --git a/crates/act3/src/coop/lead.rs b/crates/act3/src/coop/lead.rs
 new file mode 100644
-index 0000000..49dbe77
+index 0000000..9e56463
 --- /dev/null
 +++ b/crates/act3/src/coop/lead.rs
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,441 @@
 +//! Scratch experiment, not part of ArkGuardRL-Core. X_LEAD=<samples>:<changes>:<first>:<top>:<confirm>:<rounds> (unset: nothing
 +//! here runs): before a co-op leader round the seats of X_LEAD_SEATS (default 0) fight candidate layouts on copies of the match
 +//! and stand in the best one. The value of a layout in the Hidden Core is the seat's OWN damage per second, not the team's.
@@ -426,6 +687,7 @@ index 0000000..49dbe77
 +//! Several, separated by commas: each searches for itself, and the first one's layout stands.
 +//! X_LEAD_LINEUP=<battles>:<top>:<confirm> (default off): after the layout, every operator of the 整备区 in turn takes the place of every
 +//! fielded one (the game's own move onto an occupied tile), judged the same way; a change that wins is followed by one more round of layouts.
++//! X_LEAD_LINEUP_ROUNDS=<n> (default 1): as long as such a change wins, up to n of them one after the other.
 +//! No battle here uses the match's own seeds.
 +use super::*;
 +use crate::placement::{self, generator::{self, GenCfg}, plan::{board_plan, plan_out, sig_of}, snapshot::state_of};
@@ -447,13 +709,113 @@ index 0000000..49dbe77
 +pub(super) fn cfg() -> Option<Cfg> { static C: OnceLock<Option<Cfg>> = OnceLock::new(); *C.get_or_init(|| parse("X_LEAD")) }
 +fn knows() -> &'static [Know] {
 +    static C: OnceLock<Vec<Know>> = OnceLock::new();
-+    C.get_or_init(|| var("X_LEAD_KNOW").unwrap_or("mates".into()).split(',').map(|x| match x.trim() { "mates" => Know::Mates, "none" => Know::Nothing, "self" => Know::Own, "all" => Know::All, x => panic!("X_LEAD_KNOW={x}") }).collect())
++    C.get_or_init(|| var("X_LEAD_KNOW").unwrap_or("mates".into()).split(',').map(know_of).collect())
 +}
 +/// X_LEAD_EVAL=<battles> (default 0): the layout before and the one found fight as many whole battles with the real pairs and boards, on seeds of their own (the record's `eval`)
 +fn evals() -> usize { static C: OnceLock<usize> = OnceLock::new(); *C.get_or_init(|| var("X_LEAD_EVAL").map(|s| s.parse().expect("X_LEAD_EVAL")).unwrap_or(0)) }
 +fn lineup() -> Option<(usize, usize, usize)> {
 +    static C: OnceLock<Option<(usize, usize, usize)>> = OnceLock::new();
 +    *C.get_or_init(|| var("X_LEAD_LINEUP").map(|s| { let v: Vec<usize> = s.split(':').map(|x| x.trim().parse().expect("X_LEAD_LINEUP")).collect(); assert_eq!(v.len(), 3, "X_LEAD_LINEUP=<battles>:<top>:<confirm>"); (v[0], v[1], v[2]) }))
++}
++fn lineup_rounds() -> usize { static C: OnceLock<usize> = OnceLock::new(); *C.get_or_init(|| var("X_LEAD_LINEUP_ROUNDS").map(|s| s.parse().expect("X_LEAD_LINEUP_ROUNDS")).unwrap_or(1)) }
++/// How one search is set. `nets`: whose samples it starts from: 0 seat 0's own bundle when it has one, else the match's; 1 the match's; 2 both.
++#[derive(Clone, Copy, Debug)]
++pub(super) struct How { pub cfg: Cfg, pub lineup: Option<(usize, usize, usize)>, pub swaps: usize, pub know: Know, pub nets: u8 }
++/// X_LEAD_ARMS=<arm>;…: from the seat's position in the Hidden Core round, before its own search, these are run on copies, and the layouts
++/// they find fight X_LEAD_ARMS_EVAL (default 8) whole battles with the real pairs and boards, on the same seeds. Only the record (`arms`)
++/// changes, not the match. An arm is a search of this file, <name>/<six numbers as X_LEAD>/<battles>:<top>:<confirm>:<rounds> or
++/// -/<mates|self|none|all>/<own|match|both>, or Core's own rehearsal of seat 0's bundle, <name>/<candidates>:<battles>[:<rounds>]/<left|side|pair|own>
++/// (battle::spec, X_PREVIEW_SIDE), or a layout from outside, <name>/@<folder>: the answer of Core's live layout in <folder>/<match seed>.json
++/// (X_LEAD_STATE=1 records the seat as ArkHarness would send it). A `+` after mates, self or none: as with X_LEAD_PHASES=1.
++#[derive(Clone, Copy, Debug)]
++enum Arm { Search(How, bool), Core(crate::rehearsal::Budget, crate::battle::spec::Stand), File(&'static str) }
++/// X_LEAD_PHASES=1: a field that fights alone (X_LEAD_KNOW other than `all`) has the leader's HP of its two seats and fights it to the end, so the
++/// leader goes through its later phases. Without it the leader has the HP of all four and the battle stops at half, before most of them.
++fn phases() -> bool { static C: OnceLock<bool> = OnceLock::new(); PHASES.with(|p| p.get()).unwrap_or(*C.get_or_init(|| var("X_LEAD_PHASES").as_deref() == Some("1"))) }
++thread_local! { static PHASES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
++fn arms() -> &'static [(String, Arm)] {
++    static C: OnceLock<Vec<(String, Arm)>> = OnceLock::new();
++    C.get_or_init(|| var("X_LEAD_ARMS").map(|s| s.split(';').map(|a| {
++        if let Some((name, dir)) = a.split_once("/@") { return (name.trim().to_string(), Arm::File(Box::leak(dir.trim().to_string().into_boxed_str()))); }
++        let v: Vec<&str> = a.split('/').map(str::trim).collect();
++        let n = |t: &str| -> Vec<usize> { t.split(':').map(|x| x.parse().expect("X_LEAD_ARMS")).collect() };
++        if v.len() == 3 {
++            let b = n(v[1]);
++            return (v[0].to_string(), Arm::Core(crate::rehearsal::Budget::new(b[0], b[1]).unwrap().with_rounds(b.get(2).copied().unwrap_or(0)).unwrap(), crate::battle::spec::Stand::of(v[2])));
++        }
++        assert_eq!(v.len(), 5, "X_LEAD_ARMS: {a}");
++        let (c, l) = (n(v[1]), if v[2] == "-" { vec![] } else { n(v[2]) });
++        (v[0].to_string(), Arm::Search(How { cfg: Cfg { samples: c[0], changes: c[1], first: c[2], top: c[3], confirm: c[4], rounds: c[5] }, lineup: (l.len() == 4).then(|| (l[0], l[1], l[2])), swaps: l.get(3).copied().unwrap_or(0),
++            know: know_of(v[3].trim_end_matches('+')), nets: match v[4] { "own" => 0, "match" => 1, "both" => 2, x => panic!("X_LEAD_ARMS: {x}") } }, v[3].ends_with('+')))
++    }).collect()).unwrap_or_default())
++}
++fn know_of(x: &str) -> Know { match x.trim() { "mates" => Know::Mates, "none" => Know::Nothing, "self" => Know::Own, "all" => Know::All, x => panic!("X_LEAD_KNOW={x}") } }
++/// The arms of X_LEAD_ARMS from the seat's present position; the seat is left as it was.
++pub(super) fn compare(c: &mut Coop, i: usize, seed: u32, sim: &SimCtx, f: &Field, gen: Option<&GenCfg>) -> Option<Value> {
++    if arms().is_empty() { return None; }
++    let n: usize = var("X_LEAD_ARMS_EVAL").map(|s| s.parse().expect("X_LEAD_ARMS_EVAL")).unwrap_or(8);
++    let base = cap_clone(c.take(i));
++    let view = crate::diy::take_view();
++    crate::diy::put_view(view.clone());
++    let r = base.round;
++    let eval = |c: &mut Coop, swaps: &Swaps, plan: &Plan| -> Value {
++        c.take(i);
++        crate::diy::put_view(view.clone());
++        Value::Array((0..n).map(|k| fight(c, &view, i, swaps, plan, f, k, derive_seed(seed, &format!("lead-arms:{r}:{i}:{k}")), sim, Know::All)
++            .map(|x| json!([jn(crate::jsmath::fixed_num(x.own, 5)), jn(crate::jsmath::fixed_num(x.sec, 2)), x.kill as u8])).unwrap_or(Value::Null)).collect())
++    };
++    let start = board_plan(&base);
++    let mut out = serde_json::Map::new();
++    out.insert("side".into(), json!(base.coop_boss_side.map(|x| x.0)));
++    out.insert("bossId".into(), json!(base.setup.hidden_boss_id));
++    out.insert("start".into(), eval(c, &vec![], &start));
++    if var("X_LEAD_STATE").as_deref() == Some("1") { out.insert("state".into(), crate::live::export(c.take(i))); }
++    for (name, how) in arms() {
++        c.seats[i] = cap_clone(&base);
++        c.take(i);
++        crate::diy::put_view(view.clone());
++        match how {
++            Arm::Search(how, on) => {
++                PHASES.with(|p| p.set(Some(*on)));
++                let found = search_one(c, i, seed, sim, f, gen, how);
++                PHASES.with(|p| p.set(None));
++                let Some((best, rec)) = found else { continue };
++                c.seats[i] = cap_clone(&base);
++                let v = eval(c, &best.swaps, &best.plan);
++                out.insert(name.clone(), json!({ "eval": v, "first": rec["first"], "last": rec["last"], "from": rec["from"], "fights": rec["fights"], "tried": rec["tried"], "swaps": rec["swaps"], "ms": rec["ms"] }));
++            }
++            Arm::File(dir) => {
++                let Ok(text) = std::fs::read_to_string(format!("{dir}/{seed}.json")) else { continue };
++                let answer: Value = serde_json::from_str(&text).expect("a layout");
++                let mut plan = placement::parse_plan(&answer["plan"]).expect("a plan");
++                let g = &base;
++                for s in answer["summons"].as_array().into_iter().flatten() {
++                    let free = g.board.v.iter().map(|x| &x.1).chain(g.hand.iter().flatten()).chain(g.temp.iter().flatten()).find(|p| p.kind == crate::game::Kind::Token
++                        && Some(g.d.token_ids[p.id as usize].as_str()) == s[0].as_str() && p.owner_uid.map(u64::from) == s[1].as_u64() && (plan.iter().filter(|x| x.0 == p.uid).count() as i64) < p.count.unwrap_or(1).max(1));
++                    let row = placement::parse_plan(&json!([[free.map_or(0, |p| p.uid), s[2], s[3]]])).expect("a summon");
++                    plan.extend(row);
++                }
++                let v = eval(c, &vec![], &plan);
++                out.insert(name.clone(), json!({ "eval": v }));
++            }
++            Arm::Core(budget, side) => {
++                let Some(mut own) = super::seat_gen::SeatGen::with(*budget) else { panic!("X_LEAD_ARMS: {name} needs X_SEAT0_LEADER") };
++                let t0 = std::time::Instant::now();
++                crate::battle::spec::force_half(Some(*side));
++                let rec = placement::decide(c.take(i), &mut own).unwrap_or_else(|e| Some(json!([e])));
++                crate::battle::spec::force_half(None);
++                let ms = t0.elapsed().as_millis() as u64;
++                let plan = board_plan(&c.seats[i]);
++                c.seats[i] = cap_clone(&base);
++                let v = eval(c, &vec![], &plan);
++                out.insert(name.clone(), json!({ "eval": v, "rec": rec, "ms": ms }));
++            }
++        }
++    }
++    c.seats[i] = base;
++    c.take(i);
++    crate::diy::put_view(view);
++    Some(Value::Object(out))
 +}
 +fn cap() -> f64 { static C: OnceLock<f64> = OnceLock::new(); *C.get_or_init(|| var("X_LEAD_CAP").map(|s| s.parse().expect("X_LEAD_CAP")).unwrap_or(120.0)) }
 +fn list(k: &str, d: &str) -> Vec<i64> { var(k).unwrap_or(d.into()).split(',').map(|x| x.trim().parse().unwrap_or_else(|_| panic!("{k}"))).collect() }
@@ -523,7 +885,7 @@ index 0000000..49dbe77
 +    if know != Know::All && pairs.len() == 1 && pairs[0].len() == 2 {
 +        if know == Know::Nothing { let p = pairs[0][if left { 1 } else { 0 }]; t.seats[p].board.v.clear(); }
 +        lp = 1e6;   // the fight is cut off before the team's life matters
-+        stop = Some((cap(), 0.5));
++        stop = Some((cap(), if phases() { 0.0 } else { 0.5 }));
 +    }
 +    t.set_all(|g| { g.phase = if f.hidden { Phase::HiddenCore } else { Phase::FinalAssault }; g.seed = root; });
 +    let (before, lp0) = (active_layers(&t.seats[i]), lp);
@@ -622,7 +984,7 @@ index 0000000..49dbe77
 +    let start = { let g = c.take(i); board_plan(g) };
 +    let before = eval(c, &vec![], &start);
 +    for &know in knows() {
-+        let (best, mut rec) = search_one(c, i, seed, sim, f, gen, cfg, know)?;
++        let (best, mut rec) = search_one(c, i, seed, sim, f, gen, &How { cfg, lineup: lineup(), swaps: lineup_rounds(), know, nets: 0 })?;
 +        rec["know"] = json!(format!("{know:?}"));
 +        rec["eval0"] = before.clone();
 +        rec["eval"] = if best.src == "own" { before.clone() } else { eval(c, &best.swaps, &best.plan) };
@@ -635,7 +997,8 @@ index 0000000..49dbe77
 +    all[0]["ok"] = json!(ok);
 +    Some(Value::Array(all))
 +}
-+fn search_one(c: &mut Coop, i: usize, seed: u32, sim: &SimCtx, f: &Field, gen: Option<&GenCfg>, cfg: Cfg, know: Know) -> Option<(Cand, Value)> {
++fn search_one(c: &mut Coop, i: usize, seed: u32, sim: &SimCtx, f: &Field, gen: Option<&GenCfg>, how: &How) -> Option<(Cand, Value)> {
++    let How { cfg, know, .. } = *how;
 +    let t0 = std::time::Instant::now();
 +    let mut base = cap_clone(c.take(i));
 +    if !base.board.v.iter().any(|x| x.1.kind == Kind::Chess) { return None; }
@@ -696,8 +1059,11 @@ index 0000000..49dbe77
 +                let wave = crate::waves::field::selected_boss_wave(base);
 +                let st = state_of(base, &wave, true);
 +                let (at, sd) = (board_plan(base), derive_seed(seed, &format!("lead-gen:{r}")));
-+                let own = if i == 0 { super::seat_gen::samples(base, &at, &st, true, sd, samples) } else { None };
-+                for pl in own.unwrap_or_else(|| generator::gen_candidates(base, gc, &at, &st, sd, samples).unwrap_or_default()) {
++                let own = if i == 0 && how.nets != 1 { super::seat_gen::samples(base, &at, &st, true, sd, samples) } else { None };
++                let mut pls = vec![];
++                if own.is_none() || how.nets == 2 { pls = generator::gen_candidates(base, gc, &at, &st, sd, samples).unwrap_or_default(); }
++                pls.extend(own.unwrap_or_default());
++                for pl in pls {
 +                    if seen.insert(sig_of(&pl)) { cs.push(Cand::new(&best.swaps, pl, "sample")); }
 +                }
 +            }
@@ -716,22 +1082,23 @@ index 0000000..49dbe77
 +        let cs = around(&mut base, &best, if rd == 0 { cfg.samples } else { 0 }, &mut seen);
 +        if !judge(&mut best, cs, cfg.first, cfg.top, cfg.confirm) { break; }
 +    }
-+    if let (Some((few, top, confirm)), false) = (lineup(), bench.is_empty()) {
-+        crate::diy::put_view(view.clone());
-+        let mut cs = vec![];
-+        let mut stand = cap_clone(&base);
-+        if sig_of(&best.plan) == sig_of(&board_plan(&stand)) || placement::apply(&mut stand, &best.plan).is_ok() {
-+            let on: Vec<u32> = stand.board.v.iter().filter(|x| x.1.kind == Kind::Chess).map(|x| x.1.uid).collect();
-+            for &(a, _) in &bench {
-+                for &b in &on {
-+                    let mut g = cap_clone(&stand);
-+                    let sw = vec![(a, b)];
-+                    if swap_in(&mut g, &sw) { cs.push(Cand::new(&sw, board_plan(&g), "lineup")); }
++    if let (Some((few, top, confirm)), false) = (how.lineup, bench.is_empty()) {
++        for _ in 0..how.swaps {
++            crate::diy::put_view(view.clone());
++            let mut cs = vec![];
++            let mut stand = cap_clone(&base);
++            if swap_in(&mut stand, &best.swaps) && (sig_of(&best.plan) == sig_of(&board_plan(&stand)) || placement::apply(&mut stand, &best.plan).is_ok()) {
++                let on: Vec<u32> = stand.board.v.iter().filter(|x| x.1.kind == Kind::Chess).map(|x| x.1.uid).collect();
++                let off: Vec<u32> = stand.hand.iter().chain(stand.temp.iter()).flatten().filter(|p| p.kind == Kind::Chess).map(|p| p.uid).collect();
++                for &a in &off {
++                    for &b in &on {
++                        let mut g = cap_clone(&stand);
++                        if swap_in(&mut g, &vec![(a, b)]) { cs.push(Cand::new(&[best.swaps.clone(), vec![(a, b)]].concat(), board_plan(&g), "lineup")); }
++                    }
 +                }
 +            }
-+        }
-+        // the swap is played on the seat's own layout, then the board takes the layout found so far with the newcomer in its place
-+        if !cs.is_empty() && judge(&mut best, cs, few, top, confirm) {
++            // the swap is played on the seat's own layout, then the board takes the layout found so far with the newcomer in its place
++            if cs.is_empty() || !judge(&mut best, cs, few, top, confirm) { break; }
 +            crate::diy::put_view(view.clone());
 +            let mut g = cap_clone(&base);
 +            if swap_in(&mut g, &best.swaps) {
@@ -876,14 +1243,15 @@ index 0000000..19230d4
 +}
 diff --git a/crates/act3/src/coop/norm.rs b/crates/act3/src/coop/norm.rs
 new file mode 100644
-index 0000000..585544c
+index 0000000..4ae8244
 --- /dev/null
 +++ b/crates/act3/src/coop/norm.rs
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,119 @@
 +//! Scratch experiment, not part of ArkGuardRL-Core. X_NORM=<samples>:<changes>:<first>:<top>:<confirm>:<rounds> (unset: nothing here
 +//! runs): in every normal round the seats of X_LEAD_SEATS (default 0) fight candidate layouts against the round's own wave on copies of
 +//! the seat, and stand in the best. The value is the one Core's own rehearsal uses (crate::rehearsal::normal_score): half a point a bond
 +//! layer, minus the LP lost; X_NORM_LAYER=<points a layer>. X_NORM_FROM=<round> (default 1).
++//! X_NORM_BOND=<bond id>:<weight>[,…] (`*` for the bonds not named; unset: every layer counts the same): layers are weighed by their bond.
 +//! No battle here uses the match's own seeds, and only the seat's own board is needed.
 +use super::*;
 +use super::lead::{body, change, wanted_seat, Cfg};
@@ -894,6 +1262,13 @@ index 0000000..585544c
 +fn num(k: &str, d: f64) -> f64 { std::env::var(k).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(d) }
 +fn layer() -> f64 { static C: OnceLock<f64> = OnceLock::new(); *C.get_or_init(|| num("X_NORM_LAYER", 0.5)) }
 +pub(super) fn wanted(seat: usize, round: i64) -> bool { static C: OnceLock<f64> = OnceLock::new(); wanted_seat(seat) && round as f64 >= *C.get_or_init(|| num("X_NORM_FROM", 1.0)) }
++
++/// the weight of a layer by bond, the bonds not named last under `*`
++fn weights() -> Option<&'static Vec<(String, f64)>> {
++    static C: OnceLock<Option<Vec<(String, f64)>>> = OnceLock::new();
++    C.get_or_init(|| std::env::var("X_NORM_BOND").ok().filter(|s| !s.is_empty()).map(|s| s.split(',').map(|x| { let (a, b) = x.split_once(':').expect("X_NORM_BOND=<bond>:<weight>"); (a.trim().to_string(), b.trim().parse().unwrap()) }).collect())).as_ref()
++}
++fn weight(w: &[(String, f64)], id: &str) -> f64 { w.iter().find(|x| x.0 == id).or_else(|| w.iter().find(|x| x.0 == "*")).map(|x| x.1).unwrap_or(1.0) }
 +
 +struct Cand<'d> { plan: Plan, seat: Game<'d>, pos: f64, res: Vec<[f64; 5]> }
 +impl<'d> Cand<'d> {
@@ -906,7 +1281,14 @@ index 0000000..585544c
 +            *rng = Rng::new(stream.wrapping_add((k as u32 + 1).wrapping_mul(0x9e37_79b9)));
 +        }
 +        seat.seed = stream;
++        let before = seat.layers.clone();
 +        crate::game::preview_prep_end(&mut seat);
++        let pos = match weights() {
++            // what the end of the prep really added, bond by bond, and what this layout earns at the start of the next prep
++            Some(w) => seat.layers.iter().map(|x| weight(w, &seat.d.bonds[x.0 as usize].id) * (x.1 - before.iter().find(|y| y.0 == x.0).map(|y| y.1).unwrap_or(0.0))).sum::<f64>()
++                + weight(w, "*") * placement::positional::phases(&seat, &board_plan(&seat))[1],
++            None => pos,
++        };
 +        Some(Cand { plan, seat, pos, res: vec![] })
 +    }
 +    fn value(&self) -> f64 { let n = self.res.len().max(1) as f64; self.res.iter().map(|x| -x[0] + layer() * (x[2] + x[4] + self.pos) + 0.001 * x[3]).sum::<f64>() / n }
@@ -927,7 +1309,17 @@ index 0000000..585544c
 +    let mut best = Cand::new(&base, start.clone(), stream)?;
 +    let mut fight = |x: &mut Cand, from: usize, count: usize| for k in from..from + count {
 +        let plan = board_plan(&x.seat);
-+        x.res.push(crate::battle::preview::normal(&mut x.seat, sim, &wave, &plan, derive_seed(seed, &format!("norm:{r}:{i}:{k}")), None));
++        let sd = derive_seed(seed, &format!("norm:{r}:{i}:{k}"));
++        x.res.push(match weights() {
++            None => crate::battle::preview::normal(&mut x.seat, sim, &wave, &plan, sd, None),
++            Some(w) => {
++                let mut log = vec![];
++                let mut row = crate::battle::preview::normal(&mut x.seat, sim, &wave, &plan, sd, Some(&mut log));
++                let sum = |key: &str| log[0].per_player[key].as_object().into_iter().flatten().map(|(b, v)| weight(w, b) * v.as_f64().unwrap_or(0.0)).sum::<f64>();
++                (row[2], row[4]) = (sum("layerGains"), sum("tempLayerGains"));
++                row
++            }
++        });
 +        fights += 1;
 +    };
 +    let mut from: Vec<&str> = vec![];
@@ -1157,13 +1549,15 @@ index 0000000..45c3214
 +}
 diff --git a/crates/act3/src/coop/seat_gen.rs b/crates/act3/src/coop/seat_gen.rs
 new file mode 100644
-index 0000000..59aaf6c
+index 0000000..7862836
 --- /dev/null
 +++ b/crates/act3/src/coop/seat_gen.rs
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,83 @@
 +//! Scratch experiment, not part of ArkGuardRL-Core. Seat 0 with placement weights of its own, the other seats on ECON_GEN_RS:
 +//! X_SEAT0_NORMAL=<bundle> for normal rounds, X_SEAT0_LEADER=<bundle> for leader rounds (either alone: the other kind keeps ECON_GEN_RS),
-+//! X_SEAT0_REHEARSE=<candidates>:<battles> for normal rounds (crate::rehearsal).
++//! X_SEAT0_REHEARSE=<candidates>:<battles>[:<rounds>] for normal rounds, X_SEAT0_REHEARSE_LEADER=<the same> for leader rounds: Core's own rehearsal
++//! (crate::rehearsal), the seat alone against one seat's share of the pool. X_SOLO_VIEW=1: a V3 bundle reads its half of a pair's leader
++//! map as the single-player board it was trained on (placement::snapshot, `solo`), which also lets its re-ranker work there.
 +use crate::gen::GenRs;
 +use crate::game::{Game, Plan};
 +use crate::placement::{generator::{GenCfg, Generator}, plan::{gen_check, plan_of_json, sig_of}, PlacementProvider, Proposal, Request};
@@ -1171,33 +1565,48 @@ index 0000000..59aaf6c
 +use serde_json::{json, Value};
 +use std::sync::OnceLock;
 +
-+struct Models { normal: Option<GenRs>, leader: Option<GenRs>, budget: Option<Budget>, cfg: GenCfg }
++struct Models { normal: Option<GenRs>, leader: Option<GenRs>, budget: [Option<Budget>; 2], cfg: GenCfg }
 +fn models() -> Option<&'static Models> {
 +    static M: OnceLock<Option<Models>> = OnceLock::new();
 +    M.get_or_init(|| {
 +        let load = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty()).map(|p| GenRs::load_current(&p).unwrap_or_else(|e| panic!("{k}: {e}")));
-+        let budget = std::env::var("X_SEAT0_REHEARSE").ok().filter(|s| !s.is_empty()).map(|s| {
-+            let (k, n) = s.split_once(':').expect("X_SEAT0_REHEARSE=<candidates>:<battles>");
-+            Budget::new(k.parse().unwrap(), n.parse().unwrap()).unwrap()
++        let budget = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty()).map(|s| {
++            let v: Vec<usize> = s.split(':').map(|x| x.trim().parse().unwrap_or_else(|_| panic!("{k}=<candidates>:<battles>[:<rounds>]"))).collect();
++            Budget::new(v[0], v[1]).unwrap().with_rounds(v.get(2).copied().unwrap_or(0)).unwrap()
 +        });
++        let budget = [budget("X_SEAT0_REHEARSE"), budget("X_SEAT0_REHEARSE_LEADER")];
 +        let (normal, leader) = (load("X_SEAT0_NORMAL"), load("X_SEAT0_LEADER"));
-+        if normal.is_none() && leader.is_none() && budget.is_none() { return None; }
++        if normal.is_none() && leader.is_none() && budget.iter().all(Option::is_none) { return None; }
 +        Some(Models { normal, leader, budget, cfg: GenCfg { ports: vec![], all: true, mode: Some("b".into()), k: None } })
 +    }).as_ref()
 +}
-+pub(super) struct SeatGen(&'static Models);
++pub(super) struct SeatGen(&'static Models, Option<Budget>);
 +impl SeatGen {
-+    pub(super) fn new() -> Option<SeatGen> { models().map(SeatGen) }
++    pub(super) fn new() -> Option<SeatGen> { models().map(|m| SeatGen(m, None)) }
++    /// the same with another budget for leader rounds
++    pub(super) fn with(budget: Budget) -> Option<SeatGen> { models().map(|m| SeatGen(m, Some(budget))) }
 +    fn model(&self, boss: bool) -> &'static GenRs {
 +        let own = if boss { self.0.leader.as_ref() } else { self.0.normal.as_ref() };
 +        own.or_else(|| if boss { None } else { crate::gen::rs_normal() }).or_else(crate::gen::rs).expect("ECON_GEN_RS")
 +    }
 +}
++/// `state` as `m` was trained to read it.
++fn view(m: &GenRs, mut state: Value) -> Value {
++    let o = state.as_object_mut().expect("a placement state");
++    if let Some(w) = o.remove("solo").filter(|_| m.is_formation()) {
++        o.insert("wave".into(), w);
++        o.remove("side");
++        o.remove("colOffset");
++    }
++    state
++}
 +impl PlacementProvider for SeatGen {
-+    fn rehearsal(&self, boss: bool) -> Option<Budget> { if boss { None } else { self.0.budget } }
-+    fn propose(&mut self, request: Request<'_>) -> Result<Proposal, String> {
-+        let mut g = Generator::native(&self.0.cfg, self.model(request.boss), None);
-+        g.alternatives = self.0.budget.is_some() && !request.boss;
++    fn rehearsal(&self, boss: bool) -> Option<Budget> { self.1.filter(|_| boss).or(self.0.budget[boss as usize]) }
++    fn propose(&mut self, mut request: Request<'_>) -> Result<Proposal, String> {
++        let m = self.model(request.boss);
++        request.state = view(m, request.state);
++        let mut g = Generator::native(&self.0.cfg, m, None);
++        g.alternatives = self.rehearsal(request.boss).is_some();
 +        g.propose(request)
 +    }
 +}
@@ -1206,10 +1615,20 @@ index 0000000..59aaf6c
 +pub(super) fn samples(g: &mut Game, start: &Plan, state: &Value, boss: bool, seed: u32, k: usize) -> Option<Vec<Plan>> {
 +    let m = models()?;
 +    let own = if boss { m.leader.as_ref() } else { m.normal.as_ref() }?;
++    let state = view(own, state.clone());
++    let mut rows: Vec<Value> = vec![];
++    if own.is_formation() {
++        // the re-ranker's own order of its tactics (relay, rescue, swaps, ...), best first
++        if let Ok(r) = own.respond(&json!({ "state": state, "seed": seed, "mode": "b", "alternatives": true })) {
++            rows.push(r["plan"].clone());
++            rows.extend(r["alternatives"].as_array().into_iter().flatten().map(|x| x[1].clone()));
++        }
++    }
 +    let r = own.respond(&json!({ "state": state, "seed": seed, "mode": "a", "K": k, "plans": true })).ok()?;
++    rows.extend(r["plans"].as_array().into_iter().flatten().cloned());
 +    let mut out = vec![start.clone()];
 +    let mut seen = std::collections::BTreeSet::from([sig_of(start)]);
-+    for sample in r["plans"].as_array().into_iter().flatten() {
++    for sample in &rows {
 +        let Some(rows) = sample.as_array() else { continue };
 +        if gen_check(g, rows).is_some() { continue; }
 +        let Some(plan) = plan_of_json(sample) else { continue };
@@ -1294,6 +1713,234 @@ index 0000000..6edeff3
 +    crate::diy::put_view(view);
 +    let units: Vec<Value> = base.board.v.iter().map(|x| &x.1).map(|p| json!([p.uid, base.d.ch(p.id).id, format!("{:?}", p.kind), p.items.iter().map(|x| base.d.items[x.id as usize].id.clone()).collect::<Vec<_>>()])).collect();
 +    json!({ "r": r, "side": base.coop_boss_side.map(|x| x.0), "stage": base.stage_id, "bossId": base.setup.hidden_boss_id, "units": units, "layouts": out, "draws": draws, "ms": t0.elapsed().as_millis() as u64 })
++}
+diff --git a/crates/act3/src/coop/trace.rs b/crates/act3/src/coop/trace.rs
+new file mode 100644
+index 0000000..c0f3f81
+--- /dev/null
++++ b/crates/act3/src/coop/trace.rs
+@@ -0,0 +1,29 @@
++//! Scratch experiment, not part of ArkGuardRL-Core. X_TRACE=1 (unset: nothing here runs): every economy decision of the seats of
++//! X_LEAD_SEATS (default 0) goes into the record, [round, shop level, funds before it, what, of which]. For a refresh and for the end of the
++//! prep `of which` is what the shop still offered, so what was passed over can be counted. Nothing in the match changes.
++use super::*;
++use crate::econ::cands::Act;
++use std::cell::RefCell;
++use std::sync::OnceLock;
++
++pub(super) fn on() -> bool { static C: OnceLock<bool> = OnceLock::new(); *C.get_or_init(|| std::env::var("X_TRACE").as_deref() == Ok("1")) }
++thread_local! { static ROWS: RefCell<Vec<Value>> = const { RefCell::new(vec![]) }; }
++pub(super) fn take() -> Value { ROWS.with(|r| Value::Array(std::mem::take(&mut *r.borrow_mut()))) }
++
++pub(super) fn note(g: &Game, act: &Act) {
++    if !on() { return; }
++    let d = g.d;
++    let name = |kind: Kind, id: u16| -> String { match kind { Kind::Chess => d.ch(id).id.clone(), Kind::Item => d.it(id).id.clone(), Kind::Token => d.token_ids[id as usize].clone() } };
++    let piece = |u: u32| g.piece(u).map(|p| json!(name(p.kind, p.id))).unwrap_or(Value::Null);
++    let shop = || Value::Array(g.shop.slots.iter().map(|s| s.as_ref().filter(|s| !s.sold).map(|s| json!(name(s.kind, s.id))).unwrap_or(Value::Null)).collect());
++    let of = match act {
++        Act::Buy(i) => g.shop.slots.get(*i).and_then(|s| s.as_ref()).map(|s| json!([name(s.kind, s.id), jn(s.base_price)])).unwrap_or(Value::Null),
++        Act::Offer(i) => g.offers.first().map(|o| json!([o.slots.get(*i).map(|s| name(s.kind, s.id)), o.tier, o.source, o.slots.iter().map(|s| name(s.kind, s.id)).collect::<Vec<_>>()])).unwrap_or(Value::Null),
++        Act::SkipOffer => g.offers.first().map(|o| json!([null, o.tier, o.source, o.slots.iter().map(|s| name(s.kind, s.id)).collect::<Vec<_>>()])).unwrap_or(Value::Null),
++        Act::Sell(u) | Act::Bench(u) | Act::Field(u) | Act::Destroy(u) => piece(*u),
++        Act::Equip(a, b) | Act::Link(a, b) => json!([piece(*a), piece(*b)]),
++        Act::Refresh | Act::End | Act::Freeze => shop(),
++        _ => Value::Null,
++    };
++    ROWS.with(|r| r.borrow_mut().push(json!([g.round, g.shop.level, jn(g.funds), act.kind(), of])));
++}
+diff --git a/crates/act3/src/coop/who.rs b/crates/act3/src/coop/who.rs
+new file mode 100644
+index 0000000..d57e3e3
+--- /dev/null
++++ b/crates/act3/src/coop/who.rs
+@@ -0,0 +1,187 @@
++//! Scratch experiment, not part of ArkGuardRL-Core. X_WHO=<battles> (unset: nothing here runs): in the Hidden Core round, what one more
++//! operator would do for its commander's own damage. On copies of the match every operator of the match's pool (tier X_WHO_TIER and up,
++//! default 3; the normal and the elite one) takes the place of the fielded operator that is missed least, the placement net lays the new
++//! line-up out, and the best ones fight again on fresh seeds against the line-up as it is. The match itself goes on unchanged.
++//! X_WHO_IDS=own[,<operator id>…]: a shorter question. Only these (`own`: the picks the seat brought; the normal and the elite one, whether the
++//! match has copies left or not, but no banned ones) are tried, each in the place of every fielded operator, whose equipment it takes over.
++//! X_WHO battles on the seat's own field choose the place (everybody else stays where they are, unless the newcomer may not stand there: then two layouts of the net), as many the layout there (the one as it is and 8
++//! of the placement net's), and that line-up then fights 6 whole battles on fresh seeds (the record's kind `whom`).
++use super::lead::{self, Field, Know};
++use super::*;
++use crate::placement::{generator::{self, GenCfg}, plan::board_plan, snapshot::state_of};
++use crate::data::CId;
++use std::sync::OnceLock;
++
++fn num(k: &str, d: usize) -> usize { std::env::var(k).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(d) }
++pub(super) fn battles() -> usize { static C: OnceLock<usize> = OnceLock::new(); *C.get_or_init(|| num("X_WHO", 0)) }
++
++/// the seat with a new operator `id` where `out` stood; what `out` wore and summoned goes with it
++pub(super) fn replace<'d>(g: &Game<'d>, out: u32, id: CId) -> Option<Game<'d>> {
++    let mut g = cap_clone(g);
++    let at = g.board.v.iter().position(|x| x.1.uid == out)?;
++    let mut p = g.new_piece(Kind::Chess, id);
++    p.dir = g.board.v[at].1.dir;
++    g.board.v[at].1 = p;
++    g.board.v.retain(|x| x.1.owner_uid != Some(out));
++    g.recompute();
++    Some(g)
++}
++/// the layout as it stands and `k` of the placement net's
++fn layouts(g: &mut Game, gen: Option<&GenCfg>, seed: u32, k: usize) -> Vec<Plan> {
++    let at = board_plan(g);
++    let Some(gc) = gen else { return vec![at] };
++    let wave = crate::waves::field::selected_boss_wave(g);
++    let st = state_of(g, &wave, true);
++    generator::gen_candidates(g, gc, &at, &st, seed, k).unwrap_or_else(|_| vec![at])
++}
++
++/// X_WHO_IDS: these operators in the place of every fielded one, with its equipment
++fn whom<'d>(c: &mut Coop<'d>, i: usize, seed: u32, sim: &SimCtx, f: &Field, gen: Option<&GenCfg>, ids: &str) -> Value {
++    let (t0, n, m) = (std::time::Instant::now(), battles(), 6usize);
++    let base = cap_clone(c.take(i));
++    let view = crate::diy::take_view();
++    let (d, r) = (base.d, base.round);
++    let sd = derive_seed(seed, &format!("who-gen:{r}:{i}"));
++    let j = |x: f64| jn(crate::jsmath::fixed_num(x, 4));
++    let mut fights = 0usize;
++    // own share of the pool a second × 1e4 and the kills of the seat `g` standing as `p`, over battles from..from + n
++    let mut worth = |c: &mut Coop<'d>, g: &Game<'d>, p: &Plan, from: usize, n: usize, know: Know| -> Option<(f64, f64)> {
++        c.seats[i] = cap_clone(g);
++        crate::diy::put_view(view.clone());
++        let v: Vec<lead::Fight> = (from..from + n).filter_map(|k| lead::fight(c, &view, i, &vec![], p, f, k, derive_seed(seed, &format!("whom:{r}:{i}:{k}")), sim, know)).collect();
++        fights += v.len();
++        (v.len() == n).then(|| (v.iter().map(|x| x.own).sum::<f64>() / v.iter().map(|x| x.sec).sum::<f64>().max(1.0) * 1e4, v.iter().filter(|x| x.kill).count() as f64 / n as f64))
++    };
++    // the best of the plans by the first battles
++    let mut best_of = |c: &mut Coop<'d>, g: &Game<'d>, plans: Vec<Plan>| -> Option<(f64, Plan)> {
++        let mut top: Option<(f64, Plan)> = None;
++        for p in plans { if let Some(v) = worth(c, g, &p, 0, n, Know::Mates) { if top.as_ref().is_none_or(|t| v.0 > t.0) { top = Some((v.0, p)); } } }
++        top
++    };
++    // the board as it stands, where the game lets everybody stand there, and `k` layouts of the net
++    let lay = |g: &mut Game<'d>, k: usize| -> Vec<Plan> {
++        crate::diy::put_view(view.clone());
++        let at = board_plan(g);
++        let ok = crate::placement::plan::gen_check(g, crate::placement::plan::plan_out(&at).as_array().unwrap()).is_none();
++        if ok && k == 0 { return vec![at]; }
++        layouts(g, gen, sd, k.max(2)).into_iter().skip(if ok { 0 } else { 1 }).collect()
++    };
++    let mut g0 = cap_clone(&base);
++    let was = { let p = lay(&mut g0, 8); best_of(c, &base, p) };
++    let on: Vec<(u32, u16)> = base.board.v.iter().map(|x| &x.1).filter(|p| p.kind == Kind::Chess).map(|p| (p.uid, p.id)).collect();
++    // (name, id): the two forms of every wanted operator the match allows
++    let mut want: Vec<(String, CId)> = vec![];
++    for x in ids.split(',').map(str::trim) {
++        let of = |name: &str, b: CId| [(name.to_string(), Some(b)), (format!("{name}*"), d.ch_raw(b).golden)].into_iter().filter_map(|(a, b)| b.map(|b| (a, b))).collect::<Vec<_>>();
++        if x == "own" {
++            if let Some(s) = base.diy.as_ref() { for p in &s.roster { want.extend(of(&s.tab.tiers[p.ti].cands[p.ci].char_id, p.base)); } }
++        } else if let Some(b) = d.cid(x).filter(|b| !base.banned_chess.contains(b)) { want.extend(of(x, b)); }
++    }
++    let mut found: Vec<(String, u32, Game<'d>, Plan, f64)> = vec![];
++    for (name, id) in &want {
++        let mut top: Option<(u32, Game<'d>, Plan, f64)> = None;
++        for &(out, was_id) in &on {
++            if was_id == *id { continue; }
++            crate::diy::put_view(view.clone());
++            let worn = base.piece(out).map(|p| p.items.clone()).unwrap_or_default();
++            let Some(mut g) = replace(&base, out, *id) else { continue };
++            let slots = d.equip_slots(*id).max(1) as usize;
++            if let Some(q) = g.board.v.iter_mut().rev().find(|q| q.1.kind == Kind::Chess && q.1.id == *id && q.1.items.is_empty()) { q.1.items = worn.into_iter().take(slots).collect(); }
++            g.recompute();
++            let ps = lay(&mut g, 0);
++            if let Some((v, p)) = best_of(c, &g, ps) { if top.as_ref().is_none_or(|t| v > t.3) { top = Some((out, g, p, v)); } }
++        }
++        if let Some((_, g, p, v)) = top.as_mut() { let ps = lay(g, 8); if let Some(x) = best_of(c, g, ps) { (*v, *p) = x; } }
++        if let Some((out, g, p, v)) = top { found.push((name.clone(), out, g, p, v)); }
++    }
++    let again = was.as_ref().and_then(|x| worth(c, &base, &x.1, n, m, Know::All));
++    let mut rows = vec![];
++    for (name, out, g, p, v) in &found {
++        let w = worth(c, g, p, n, m, Know::All);
++        let id = on.iter().find(|x| x.0 == *out).map(|x| d.ch(x.1).id.clone());
++        rows.push(json!([name, id, j(*v), w.map(|x| j(x.0)), w.map(|x| j(x.1))]));
++    }
++    c.seats[i] = base;
++    c.take(i);
++    crate::diy::put_view(view);
++    let g = &c.seats[i];
++    let mine: Vec<Value> = g.bonds.iter().enumerate().filter_map(|(k, s)| s.filter(|s| s.tier >= 1).map(|s| json!([d.bonds[k].id, s.tier, jn(s.layers)]))).collect();
++    json!({ "r": r, "kind": "whom", "base": was.map(|x| j(x.0)), "again": again.map(|x| j(x.0)), "kill": again.map(|x| j(x.1)), "bonds": mine,
++        "on": on.iter().map(|x| d.ch(x.1).id.clone()).collect::<Vec<_>>(), "rows": rows, "fights": fights, "ms": t0.elapsed().as_millis() as u64 })
++}
++
++pub(super) fn test<'d>(c: &mut Coop<'d>, i: usize, seed: u32, sim: &SimCtx, f: &Field, gen: Option<&GenCfg>) -> Value {
++    if let Some(ids) = std::env::var("X_WHO_IDS").ok().filter(|s| !s.trim().is_empty()) { return whom(c, i, seed, sim, f, gen, &ids); }
++    let (t0, n) = (std::time::Instant::now(), battles());
++    let base = cap_clone(c.take(i));
++    let view = crate::diy::take_view();
++    let (d, r) = (base.d, base.round);
++    let sd = derive_seed(seed, &format!("who-gen:{r}:{i}"));
++    let j = |x: f64| jn(crate::jsmath::fixed_num(x, 4));
++    let mut fights = 0usize;
++    // own share of the pool a second × 1e4 of the seat `g` with its best layout, over battles from..from + n
++    let mut worth = |c: &mut Coop<'d>, g: &Game<'d>, plans: &[Plan], from: usize, n: usize| -> Option<f64> {
++        c.seats[i] = cap_clone(g);
++        let mut best: Option<f64> = None;
++        for p in plans {
++            crate::diy::put_view(view.clone());
++            let v: Vec<lead::Fight> = (from..from + n).filter_map(|k| lead::fight(c, &view, i, &vec![], p, f, k, derive_seed(seed, &format!("who:{r}:{i}:{k}")), sim, Know::Mates)).collect();
++            fights += v.len();
++            if v.len() < n { continue; }
++            let x = v.iter().map(|x| x.own).sum::<f64>() / v.iter().map(|x| x.sec).sum::<f64>().max(1.0) * 1e4;
++            if best.is_none_or(|b| x > b) { best = Some(x); }
++        }
++        best
++    };
++    let mut g0 = cap_clone(&base);
++    crate::diy::put_view(view.clone());
++    let p0 = layouts(&mut g0, gen, sd, 1);
++    let was = worth(c, &base, &p0, 0, n);
++    // who is missed least
++    let on: Vec<(u32, u16)> = base.board.v.iter().map(|x| &x.1).filter(|p| p.kind == Kind::Chess).map(|p| (p.uid, p.id)).collect();
++    let mut left: Vec<(u32, f64)> = vec![];
++    for &(uid, _) in &on {
++        let mut g = cap_clone(&base);
++        g.board.v.retain(|x| x.1.uid != uid && x.1.owner_uid != Some(uid));
++        crate::diy::put_view(view.clone());
++        g.recompute();
++        let p = vec![board_plan(&g)];
++        if let Some(x) = worth(c, &g, &p, 0, n.max(2)) { left.push((uid, x)); }
++    }
++    left.sort_by(|a, b| b.1.total_cmp(&a.1));
++    // everybody the match still has, in the place of the one missed least, then the better half in the place of the next two
++    let tier = num("X_WHO_TIER", 3) as i64;
++    let ids: Vec<CId> = base.pool.order.iter().copied().filter(|&b| d.chess_tier(b) >= tier && base.pool.left(b) > 0).flat_map(|b| [Some(b), d.ch(b).golden]).flatten().collect();
++    let mut rows: Vec<(CId, u32, f64)> = vec![];
++    let mut order: Vec<CId> = ids.clone();
++    for (stage, x) in left.iter().take(3).enumerate() {
++        for &id in &order {
++            crate::diy::put_view(view.clone());
++            let Some(mut g) = replace(&base, x.0, id) else { continue };
++            let ps = layouts(&mut g, gen, sd, 1);
++            let Some(v) = worth(c, &g, &ps, 0, n) else { continue };
++            match rows.iter_mut().find(|y| y.0 == id) { Some(y) => if v > y.2 { *y = (id, x.0, v); }, None => rows.push((id, x.0, v)) }
++        }
++        rows.sort_by(|a, b| b.2.total_cmp(&a.2));
++        order = rows.iter().take(if stage == 0 { 24 } else { 12 }).map(|y| y.0).collect();
++    }
++    // the best eight and the line-up as it is, on battles nobody has fought
++    let m = 6;
++    let again = worth(c, &base, &p0, n, m);
++    let mut top = vec![];
++    for y in rows.iter().take(8) {
++        crate::diy::put_view(view.clone());
++        let Some(mut g) = replace(&base, y.1, y.0) else { continue };
++        let ps = layouts(&mut g, gen, sd, 1);
++        top.push(json!([d.ch(y.0).id, y.1, worth(c, &g, &ps, n, m).map(j)]));
++    }
++    c.seats[i] = base;
++    c.take(i);
++    crate::diy::put_view(view);
++    let g = &c.seats[i];
++    let mine: Vec<Value> = g.bonds.iter().enumerate().filter_map(|(k, s)| s.filter(|s| s.tier >= 1).map(|s| json!([d.bonds[k].id, s.tier, jn(s.layers)]))).collect();
++    let loose: Vec<&str> = g.hand.iter().chain(g.temp.iter()).flatten().filter(|p| p.kind == Kind::Item).map(|p| d.it(p.id).id.as_str()).collect();
++    json!({ "r": r, "kind": "who", "base": was.map(j), "again": again.map(j), "bonds": mine, "loose": loose, "funds": jn(g.funds),
++        "on": g.board.v.iter().map(|x| &x.1).filter(|p| p.kind == Kind::Chess).map(|p| json!([p.uid, d.ch(p.id).id, p.items.iter().map(|q| d.it(q.id).id.clone()).collect::<Vec<_>>(), left.iter().find(|y| y.0 == p.uid).map(|y| j(y.1))])).collect::<Vec<_>>(),
++        "rows": rows.iter().map(|y| json!([d.ch(y.0).id, y.1, j(y.2)])).collect::<Vec<_>>(), "top": top, "fights": fights, "ms": t0.elapsed().as_millis() as u64 })
 +}
 diff --git a/crates/act3/src/econ/attn.rs b/crates/act3/src/econ/attn.rs
 index 33cc7a5..d4a31b0 100644
@@ -1385,7 +2032,7 @@ index 70d6899..8cd8f62 100644
                  th.first().copied().unwrap_or(0.0) / 6.0, next.map(|x| (x - count) / 6.0).unwrap_or(0.0), if next.is_none() && !th.is_empty() { 1.0 } else { 0.0 },
                  if s.is_none() { 1.0 } else { 0.0 }, 1.0];
 diff --git a/crates/act3/src/env.rs b/crates/act3/src/env.rs
-index d594ce5..e5fce33 100644
+index d594ce5..e203585 100644
 --- a/crates/act3/src/env.rs
 +++ b/crates/act3/src/env.rs
 @@ -20,7 +20,7 @@ mod legacy;
@@ -1393,7 +2040,7 @@ index d594ce5..e5fce33 100644
  pub(crate) use legacy::decide;
  #[cfg(feature = "legacy-tools")]
 -pub use legacy::{net_override, rand_eps, set_net_override, set_rand_eps};
-+pub use legacy::{net_override, rand_eps, set_net_override, set_rand_eps, wide_net};
++pub use legacy::{net_override, rand_eps, set_net_override, set_rand_eps, set_temper, temper, wide_net};
  
  mod combat;
  mod detail;
@@ -1406,7 +2053,7 @@ index d594ce5..e5fce33 100644
                      panic!("{}: the attention net reads {} dyn features, the candidates carry {} (ECON_MORPHFEAT)", net.unwrap(), a.dyn_w, crate::econ::cands::dyn_w());
                  }
 diff --git a/crates/act3/src/env/legacy.rs b/crates/act3/src/env/legacy.rs
-index cc06363..2899843 100644
+index cc06363..e69334d 100644
 --- a/crates/act3/src/env/legacy.rs
 +++ b/crates/act3/src/env/legacy.rs
 @@ -34,6 +34,10 @@ thread_local! {
@@ -1420,6 +2067,32 @@ index cc06363..2899843 100644
  thread_local! {
      /// 联合模拟 ECON_COOP_POOL_EPS (crate::coop): the acting seat's probability of a uniformly random candidate in place of its net's
      static RAND_EPS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+@@ -42,6 +46,12 @@ thread_local! {
+ /// sets it around a seat's decisions (a pool seat: ECON_COOP_POOL_EPS, every other seat 0)
+ pub fn set_rand_eps(e: f64) { RAND_EPS.with(|c| c.set(e)); }
+ pub fn rand_eps() -> f64 { RAND_EPS.with(|c| c.get()) }
++thread_local! {
++    /// scratch experiment (X_TEMP, crate::coop::habit): what the acting seat's logits are divided by before its action is drawn, 0 = the best one
++    static TEMPER: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
++}
++pub fn set_temper(t: f32) { TEMPER.with(|c| c.set(t)); }
++pub fn temper() -> f32 { TEMPER.with(|c| c.get()) }
+ 
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+ pub(super) enum CoreChoice { Off, Probe, Model }
+@@ -123,7 +133,11 @@ pub(crate) fn decide<'d>(g: &mut Game<'d>, sh: &Shared, cfg: &Cfg, ctx: &crate::
+         }
+         crate::tprof::stop(tp, crate::tprof::FWD);
+         let mut rnd = || rs.next();
+-        let (mut a, logp) = policy::sample(&logits, &mut rnd, cfg.greedy);
++        let (mut a, logp) = match crate::env::temper() {
++            t if t == 1.0 => policy::sample(&logits, &mut rnd, cfg.greedy),
++            t if t <= 0.0 => policy::sample(&logits, &mut rnd, true),
++            t => policy::sample(&logits.iter().map(|x| x / t).collect::<Vec<f32>>(), &mut rnd, false),
++        };
+         // ECON_COOP_POOL_EPS: a pool seat (a weaker teammate) takes a uniformly random candidate with that probability; the seat's own
+         // stream draws it, so seats without it (eps 0) play exactly as before. Its steps are frozen (out of every update): logp stays the net's.
+         let eps = rand_eps();
 diff --git a/crates/act3/src/env/prep.rs b/crates/act3/src/env/prep.rs
 index fda5146..9a72de7 100644
 --- a/crates/act3/src/env/prep.rs
@@ -1701,6 +2374,57 @@ index 4090c09..db605b4 100644
  
  #[cfg(feature = "legacy-tools")]
  pub mod coop;
+diff --git a/crates/act3/src/live.rs b/crates/act3/src/live.rs
+index 9ce8da6..65a59e9 100644
+--- a/crates/act3/src/live.rs
++++ b/crates/act3/src/live.rs
+@@ -39,6 +39,24 @@ use crate::game::{Game, Kind, Offer, Piece, HAND_SIZE, TEMP_SIZE};
+ use serde_json::{json, Value};
+ use std::collections::BTreeSet;
+ 
++/// Scratch, not part of ArkGuardRL-Core: a simulated seat in its prep as ArkHarness would send it, with the shop left out.
++pub fn export(g: &Game) -> Value {
++    let d = g.d;
++    let mut own = transaction::own(g);
++    own["shop"] = json!({ "level": g.shop.level, "slots": [] });
++    own["deployField"] = json!(match g.coop_boss_side.map(|x| x.0) { Some("R") => "bossRight", Some(_) => "bossLeft", None => "normal" });
++    own["nextEnemies"] = json!(wave::shown(g).into_iter().map(|k| json!({ "enemyKey": k })).collect::<Vec<_>>());
++    own["bounties"] = json!(g.bounties.iter().map(|b| json!({ "card": b.card, "roundsLeft": b.rounds_left })).collect::<Vec<_>>());
++    if let Some(s) = g.diy.as_deref() {
++        own["diy"] = Value::Object(s.roster.iter().map(|p| {
++            let c = &s.tab.tiers[p.ti].cands[p.ci];
++            (d.ch_raw(p.base).id.clone(), json!({ "charId": c.char_id, "skillIndex": c.skill_index, "uniEquipId": c.uni_equip_id }))
++        }).collect());
++    }
++    json!({ "config": { "modeId": d.mode_id }, "self": own, "match": { "round": g.round, "stageId": g.stage_id, "bossId": g.boss_id,
++        "hiddenBossId": g.setup.hidden_boss_id, "disabledBonds": g.disabled_bonds.iter().map(|b| d.bond(*b).id.clone()).collect::<Vec<_>>() } })
++}
++
+ type Res<T> = Result<T, String>;
+ /// the caller's placement: the generator's state (snapshot::state_of) → {"plan", "changed", "fallback"} (gen::Placement::respond)
+ pub type Place<'a> = &'a dyn Fn(&Value) -> Res<Value>;
+diff --git a/crates/act3/src/live/wave.rs b/crates/act3/src/live/wave.rs
+index 0200726..7ded13e 100644
+--- a/crates/act3/src/live/wave.rs
++++ b/crates/act3/src/live/wave.rs
+@@ -159,6 +159,17 @@ pub fn preview(sh: &Shared, req: &Value) -> Res<Value> {
+         "approx": f.approx, "partial": f.partial, "factionFallback": fallback }))
+ }
+ 
++/// Scratch, not part of ArkGuardRL-Core: the enemy kinds the prep of a simulated seat shows.
++pub(super) fn shown(g: &Game) -> BTreeSet<String> {
++    let d = g.d;
++    let mut k = g.boss_wave.as_ref().or(g.wave.as_ref()).map(|w| kinds(&Row::of_wave(d, w))).unwrap_or_default();
++    if !g.bounties.is_empty() {
++        let full = full_wave(g);
++        k.extend(field::bounty_spawns(d, g.round, &full, &g.bounties, "ai_0", None).iter().filter_map(|s| text(s, "enemyKey").map(str::to_string)));
++    }
++    k
++}
++
+ /// Set the observed wave on a fresh seat. Return the other possible picks, or None for an unknown wave.
+ pub(super) fn observe(g: &mut Game, m: &Value, own: &Value) -> Option<Vec<Pick>> {
+     let d = g.d;
 diff --git a/crates/act3/src/lpfeat.rs b/crates/act3/src/lpfeat.rs
 index 351738c..b688769 100644
 --- a/crates/act3/src/lpfeat.rs
@@ -1795,11 +2519,102 @@ index 351738c..b688769 100644
              ops[w].r = 0; ops[w].c = 4 * w as i32;
          }
      }
+diff --git a/crates/act3/src/placement.rs b/crates/act3/src/placement.rs
+index 4265f23..fc9a0fa 100644
+--- a/crates/act3/src/placement.rs
++++ b/crates/act3/src/placement.rs
+@@ -191,6 +191,14 @@ pub(crate) fn propose(
+     }))
+ }
+ 
++/// Scratch switch. X_REHEARSE_SECONDS=<normal rounds>[:<leader rounds>]: past that many seconds from the start of a prep's layout no rehearsal
++/// battle starts, as the live interface does with "seconds" (ArkHarness: at most 1). Makes a match depend on the speed of the machine.
++fn rehearse_seconds(boss: bool) -> Option<std::time::Duration> {
++    static T: std::sync::OnceLock<Option<[f64; 2]>> = std::sync::OnceLock::new();
++    T.get_or_init(|| std::env::var("X_REHEARSE_SECONDS").ok().filter(|s| !s.is_empty()).map(|s| { let v: Vec<f64> = s.split(':').map(|x| x.trim().parse().expect("X_REHEARSE_SECONDS")).collect(); [v[0], *v.last().unwrap()] }))
++        .map(|v| std::time::Duration::from_secs_f64(v[boss as usize]))
++}
++
+ pub fn decide(g: &mut Game, provider: &mut dyn PlacementProvider) -> Result<Option<Value>, String> {
+     let Some(boss) = round_kind(g) else { return Ok(None) };
+     if !g.board.v.iter().any(|x| x.1.kind == Kind::Chess) {
+@@ -201,6 +209,7 @@ pub fn decide(g: &mut Game, provider: &mut dyn PlacementProvider) -> Result<Opti
+         provider.applied(g.round, &start, &Value::Null);
+         return Ok(None);
+     }
++    let began = std::time::Instant::now();
+     let mut answer = match propose(g, provider, &start, boss) {
+         Ok(answer) => answer,
+         Err(reason) => {
+@@ -213,7 +222,7 @@ pub fn decide(g: &mut Game, provider: &mut dyn PlacementProvider) -> Result<Opti
+         let arena = crate::rehearsal::Arena::new(g, boss, vec![wave]);
+         // The game's own moves settle summons and reject anything it would not allow.
+         let settle = |seat: &mut Game, plan: &Plan| sig_of(plan) == sig_of(&start) || apply(seat, plan).is_ok();
+-        crate::rehearsal::choose(g, &mut answer, &start, budget, &arena, &settle, None, None);
++        crate::rehearsal::choose(g, &mut answer, &start, budget, &arena, &settle, rehearse_seconds(boss).map(|s| began + s), None);
+     }
+     let changed = sig_of(&answer.plan) != sig_of(&start);
+     let mut applied = false;
 diff --git a/crates/act3/src/placement/snapshot.rs b/crates/act3/src/placement/snapshot.rs
-index 40f4733..ec5583f 100644
+index 40f4733..4d0b210 100644
 --- a/crates/act3/src/placement/snapshot.rs
 +++ b/crates/act3/src/placement/snapshot.rs
-@@ -70,6 +70,11 @@ pub fn state_of(g: &mut Game, wave: &WaveJs, boss: bool) -> Value {
+@@ -45,6 +45,40 @@ pub fn formation_groups(wave: &WaveJs) -> Value {
+     }).collect())
+ }
+ 
++/// X_SOLO_VIEW=1 (scratch experiment, not part of ArkGuardRL-Core): what a pair's leader round looks like to a seat that has the map to itself.
++/// Core's V3 weights were trained on single-player boards alone. The two halves of every leader map are mirror images and a single-player leader
++/// round is the left half with the `_s` template of the same leader, so that template is the wave V3 knows; on the right half the ways of the
++/// leader and its parts are mirrored, because those do not follow the seat (a roaming leader patrols the left half). None: not such a round.
++fn solo_wave(g: &Game, boss_id: Option<&str>) -> Option<Value> {
++    let (side, _) = g.coop_boss_side?;
++    let mut wave = crate::waves::field::boss_wave_solo(g.d, &g.setup, g.round, boss_id?, true);
++    if side == "R" {
++        let own: std::collections::BTreeSet<usize> = wave.spawns.iter().filter(|s| matches!(s["tag"].as_str(), Some("boss" | "part")))
++            .filter_map(|s| s["routeIndex"].as_u64().map(|i| i as usize)).collect();
++        let flip = |p: &mut Value| if let Some(c) = p.get(1).and_then(Value::as_f64) { p[1] = jn((crate::sim::COLS - 1) as f64 - c); };
++        for i in own {
++            let r = &mut wave.routes[i];
++            flip(&mut r["start"]);
++            flip(&mut r["end"]);
++            for p in r.get_mut("checkpoints").and_then(Value::as_array_mut).into_iter().flatten() { flip(p); }
++        }
++    }
++    Some(json!({ "id": wave.template_id, "enemies": enemy_counts(&wave), "routes": route_rows(&wave), "groups": formation_groups(&wave) }))
++}
++/// 1: solo_wave; 2 (X_SOLO_VIEW=live): the pair's own wave without a side, which is what Core's live interface asks for in a multiplayer leader round
++fn solo_view() -> u8 { static C: std::sync::OnceLock<u8> = std::sync::OnceLock::new(); *C.get_or_init(|| match std::env::var("X_SOLO_VIEW").as_deref() { Ok("1") => 1, Ok("live") => 2, _ => 0 }) }
++fn enemy_counts(wave: &WaveJs) -> Map<String, Value> {
++    let mut counts = Map::new();
++    for sp in &wave.spawns { if let Some(ek) = sp.get("enemyKey").and_then(|x| x.as_str()) { let c = sp.get("count").and_then(|x| x.as_f64()).filter(|x| *x != 0.0).unwrap_or(1.0); let v = counts.get(ek).and_then(|x| x.as_f64()).unwrap_or(0.0) + c; counts.insert(ek.to_string(), jn(v)); } }
++    counts
++}
++fn route_rows(wave: &WaveJs) -> Vec<Value> {
++    wave.routes.as_array().cloned().unwrap_or_default().iter().map(|r| if r.is_object() {
++        let mut o = Map::new();
++        for (k, src) in [("m", "motion"), ("s", "start"), ("e", "end"), ("c", "checkpoints")] { if let Some(x) = r.get(src) { o.insert(k.into(), x.clone()); } }
++        Value::Object(o) } else { Value::Null }).collect()
++}
++
+ /// stateOf(m, ps, boss)
+ pub fn state_of(g: &mut Game, wave: &WaveJs, boss: bool) -> Value {
+     let d = g.d;
+@@ -56,12 +90,7 @@ pub fn state_of(g: &mut Game, wave: &WaveJs, boss: bool) -> Value {
+     for p in g.hand.iter().flatten() { if p.kind == Kind::Chess { pieces.push(with_diy_rec(d, p.id, json!({ "uid": p.uid, "id": d.ch(p.id).id, "e": if d.ch(p.id).is_golden { 1 } else { 0 }, "t": d.chess_tier(p.id), "it": p.items.iter().map(|i| json!(d.it(i.id).id)).collect::<Vec<_>>(), "at": null }))); } }
+     let mut bonds = Map::new();
+     for (i, b) in g.bonds.iter().enumerate() { if let Some(s) = b { if s.count != 0.0 || s.layers != 0.0 { bonds.insert(d.bond(i as BId).id.clone(), json!([jn(s.count), s.tier, jn(s.layers)])); } } }
+-    let mut counts = Map::new();
+-    for sp in &wave.spawns { if let Some(ek) = sp.get("enemyKey").and_then(|x| x.as_str()) { let c = sp.get("count").and_then(|x| x.as_f64()).filter(|x| *x != 0.0).unwrap_or(1.0); let v = counts.get(ek).and_then(|x| x.as_f64()).unwrap_or(0.0) + c; counts.insert(ek.to_string(), jn(v)); } }
+-    let routes: Vec<Value> = wave.routes.as_array().cloned().unwrap_or_default().iter().map(|r| if r.is_object() {
+-        let mut o = Map::new();
+-        for (k, src) in [("m", "motion"), ("s", "start"), ("e", "end"), ("c", "checkpoints")] { if let Some(x) = r.get(src) { o.insert(k.into(), x.clone()); } }
+-        Value::Object(o) } else { Value::Null }).collect();
++    let (counts, routes) = (enemy_counts(wave), route_rows(wave));
+     let hidden = boss && Some(g.round) == d.hidden_round() && g.round != d.boss_round();
+     let act: f64 = g.bonds.iter().flatten().filter(|s| s.active).map(|s| s.layers).sum();
+     let mut layers = Map::new();
+@@ -70,9 +99,19 @@ pub fn state_of(g: &mut Game, wave: &WaveJs, boss: bool) -> Value {
      let mut state = json!({ "round": g.round, "boss": boss, "hidden": hidden, "stage": g.stage_id, "bossId": if hidden { g.setup.hidden_boss_id.clone() } else { g.boss_id.clone() }, "lp": jn(g.lp), "actLayers": jn(act),
          "lvl": g.shop.level, "cap": g.deploy_cap(), "band": g.band_id, "P": null, "pieces": pieces, "bonds": bonds, "layers": layers, "deployMap": dm,
          "wave": { "id": wave.template_id, "enemies": counts, "routes": routes, "groups": formation_groups(wave) } });
@@ -1811,6 +2626,143 @@ index 40f4733..ec5583f 100644
      if let (true, Some((side, offset))) = (boss, g.coop_boss_side) {
          state["side"] = json!(side);
          state["colOffset"] = json!(offset);
++        match solo_view() {
++            1 => { let id = state["bossId"].as_str().map(str::to_owned); if let Some(w) = solo_wave(g, id.as_deref()) { state["solo"] = w; } }
++            2 => { state["solo"] = state["wave"].clone(); }
++            _ => {}
++        }
+     }
+     state
+ }
+diff --git a/crates/act3/src/rehearsal.rs b/crates/act3/src/rehearsal.rs
+index 4dbc241..a4fd231 100644
+--- a/crates/act3/src/rehearsal.rs
++++ b/crates/act3/src/rehearsal.rs
+@@ -1,6 +1,6 @@
+ //! Fight a prep's candidate layouts on copies of the seat and commit the best one.
+ //! For evaluation and real play. Training rollouts use the direct proposal: every prep here costs tens of battles.
+-use crate::game::{Game, Plan};
++use crate::game::{Dir, Game, Key, Kind, Plan};
+ use crate::placement::{plan, snapshot, Proposal};
+ use crate::waves::field::WaveJs;
+ use crate::rng::Rng;
+@@ -10,12 +10,14 @@ use std::collections::HashSet;
+ use std::time::Instant;
+ 
+ /// Every candidate fights `screen` battles, then the leading `finalists` fight `confirm` more.
++/// Each of `rounds` more contests sets the best layout so far against small changes of it.
+ #[derive(Clone, Copy, Debug)]
+ pub struct Budget {
+     pub candidates: usize,
+     pub screen: usize,
+     pub finalists: usize,
+     pub confirm: usize,
++    pub rounds: usize,
+ }
+ 
+ impl Budget {
+@@ -24,7 +26,11 @@ impl Budget {
+             return Err("rehearsal: candidates 2-64, battles 1-64".into());
+         }
+         let screen = battles.min(2);
+-        Ok(Self { candidates, screen, finalists: 4, confirm: battles - screen })
++        Ok(Self { candidates, screen, finalists: 4, confirm: battles - screen, rounds: 0 })
++    }
++    pub fn with_rounds(self, rounds: usize) -> Result<Self, String> {
++        if rounds > 16 { return Err("rehearsal: rounds 0-16".into()); }
++        Ok(Self { rounds, ..self })
+     }
+ }
+ 
+@@ -70,7 +76,7 @@ pub(crate) struct Arena {
+ impl Arena {
+     pub fn new(g: &Game, boss: bool, waves: Vec<WaveJs>) -> Self {
+         let sim = crate::battle::sim_ctx();
+-        let rules = &sim.data.raw["game"]["bossRules"];
++        let rules = crate::battle::spec::preview_rules(g, &sim);
+         let level_time = rules["levelTime"].get(g.round.to_string()).and_then(Value::as_f64).filter(|x| *x > 0.0)
+             .unwrap_or_else(|| rules["overtimeAfterReal"].as_f64().unwrap_or(120.0));
+         Self {
+@@ -146,6 +152,34 @@ fn contest(
+     Some((field[best], scores[best] - scores[0], compared))
+ }
+ 
++/// A small change of a layout: one operator turned, or put on another tile. Its summons go with it, and whoever stood there takes its place.
++fn change(g: &Game, plan: &Plan, tiles: &[Key], rng: &mut Rng) -> Option<Plan> {
++    const FACING: [Dir; 4] = [Dir::Up, Dir::Right, Dir::Down, Dir::Left];
++    let piece = |i: usize| g.piece(plan[i].0);
++    let operators: Vec<usize> = (0..plan.len()).filter(|&i| piece(i).is_some_and(|p| p.kind == Kind::Chess)).collect();
++    let i = operators[rng.pick_idx(operators.len())?];
++    let from = plan[i].1;
++    let to = match rng.int(3.0) as i32 {
++        0 => from,
++        1 => plan[operators[rng.pick_idx(operators.len())?]].1,
++        _ => tiles[rng.pick_idx(tiles.len())?],
++    };
++    let quarters = rng.int(4.0) as usize;
++    let moved: Vec<usize> = (0..plan.len()).filter(|&j| j == i
++        || piece(j).is_some_and(|p| p.kind == Kind::Token && p.owner_uid == Some(plan[i].0))).collect();
++    let mut out = plan.clone();
++    for &j in &moved {
++        let (r, c) = (0..quarters).fold((plan[j].1.0 - from.0, plan[j].1.1 - from.1), |(r, c), _| (-c, r));
++        out[j].1 = (to.0 + r, to.1 + c);
++        out[j].2 = FACING[(FACING.iter().position(|d| *d == plan[j].2)? + quarters) % 4];
++    }
++    let taken = |k: Key| moved.iter().any(|&j| out[j].1 == k);
++    let mut left: Vec<Key> = moved.iter().map(|&j| plan[j].1).filter(|&k| !taken(k)).collect();
++    let displaced: Vec<usize> = (0..plan.len()).filter(|&j| !moved.contains(&j) && taken(plan[j].1)).collect();
++    for j in displaced { out[j].1 = left.pop()?; }
++    (out != *plan).then_some(out)
++}
++
+ /// Replace the proposal only when another layout scores strictly higher over the same battles.
+ /// `gain` records the difference and `source` the winner and the number of layouts compared.
+ /// `settle` puts a layout on a copy of the seat and says whether the game accepts it.
+@@ -177,14 +211,36 @@ pub(crate) fn choose(
+         }
+         entries.push(Entry::new(seat, plan, source));
+     }
+-    let pos: Vec<f64> = entries.iter().map(|e| e.pos).collect();
+-    let Some((best, gain, compared)) = contest(entries.len(), screen, budget, &late,
+-        &mut |c, i| arena.fight(&mut entries[c], i), &|c, res| {
+-            let score = arena.score(pos[c], res);
+-            // Break ties only when another prep can still pay out.
+-            if arena.boss && g.d.supports_round(g.round + 1) { score + 1e-9 * pos[c] } else { score }
+-        }) else { return };
+-    let winner = entries.swap_remove(best);
++    // Every contest has battles of its own, so nothing is kept for its luck in an earlier one.
++    let compare = |entries: &mut Vec<Entry>, round: usize| {
++        let pos: Vec<f64> = entries.iter().map(|e| e.pos).collect();
++        contest(entries.len(), screen, budget, &late,
++            &mut |c, i| arena.fight(&mut entries[c], round * (screen + budget.confirm) + i), &|c, res| {
++                let score = arena.score(pos[c], res);
++                // Break ties only when another prep can still pay out.
++                if arena.boss && g.d.supports_round(g.round + 1) { score + 1e-9 * pos[c] } else { score }
++            })
++    };
++    let Some((mut best, mut gain, mut compared)) = compare(&mut entries, 0) else { return };
++    let mut winner = entries.swap_remove(best);
++    if budget.rounds > 0 {
++        let usable = tiles.map_or_else(|| g.clone().deploy_map_now().iter().map(|x| x.0).collect(), <[Key]>::to_vec);
++        let mut rng = Rng::new(seed(g, 1 << 17));
++        for round in 1..=budget.rounds {
++            let mut field = vec![winner];
++            for _ in 0..20 * budget.candidates {
++                if field.len() >= budget.candidates || late() { break; }
++                let Some(plan) = change(g, &field[0].plan, &usable, &mut rng) else { continue };
++                if !seen.insert(plan::sig_of(&plan)) { continue; }
++                let mut seat = g.clone();
++                if settle(&mut seat, &plan) { field.push(Entry::new(seat, plan, "change".into())); }
++            }
++            let next = compare(&mut field, round);
++            let (won, more, tried) = next.unwrap_or((0, 0.0, 1));
++            (best, gain, compared) = (best.max(won), gain + more, compared + tried - 1);
++            winner = field.swap_remove(won);
++        }
++    }
+     answer.gain = if gain.is_finite() { json!(crate::jsmath::fixed_num(gain, 3)) } else { Value::Null };
+     answer.source = json!(format!("rehearsal:{}/{compared}", winner.source));
+     if best > 0 {
 diff --git a/crates/act3/src/sim/ai.rs b/crates/act3/src/sim/ai.rs
 index 20f1bc1..d5f885c 100644
 --- a/crates/act3/src/sim/ai.rs

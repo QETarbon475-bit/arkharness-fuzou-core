@@ -1,7 +1,7 @@
 #!/bin/bash
 # 复奏四人联机实验：拉固定版本的代码和权重，打补丁，准备数据，编译。
 # 用法：bash setup.sh [工作目录，默认在本文件旁边的 work]
-# 需要 git、curl、python3 和 Rust（rustup）。只在 Linux 上试过。
+# 需要 git、curl、python3 和 Rust（rustup）。只在 Linux 上试过。V3 站位权重（55 MB）来自 ModelScope，其余都来自 GitHub。
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 W=${1:-$HERE/work}; mkdir -p "$W/weights"; W=$(cd "$W" && pwd)
@@ -27,9 +27,13 @@ echo "2/4 权重"
 R=https://github.com/Archettto/alpha-ark/releases/download
 fetch econ-v0.3.1            bb2f8abaf42d01757da0d2415dad76da78fa77188a2cc0dfcc4f9372c853b82d $R/v0.3.1/econ-v0.3.1
 fetch econ-v0.3.1.json       b64b91aad4e715c2234b2abe6691124f7758ac757077980a92ee06dbd1fc7de6 $R/v0.3.1/econ-v0.3.1.json
+fetch econ-v0.3.0            ada427681431824c859ba67b968232b29745b1d8f49114aec7ba2be34098b131 $R/v0.3.0/econ-v0.3.0
+fetch econ-v0.3.0.json       b64b91aad4e715c2234b2abe6691124f7758ac757077980a92ee06dbd1fc7de6 $R/v0.3.0/econ-v0.3.0.json
 fetch econ-v0.4.0            fff9ab4cd64867fc10311d0bebe95e0bcd771b8488c649d2595e3241e853af3f $R/v0.4.0/econ-v0.4.0
 fetch econ-v0.4.0.json       38fc2d6619bb91cce96203ab951a26ac0dee55e8ebf788a4f21ebe04c718064a $R/v0.4.0/econ-v0.4.0.json
 fetch placement-v0.2.0.genrs f97cef538b69e0e194a7924ef482cf2c3ec282c14700ec036704024c09bfa82a $R/v0.3.1/placement-v0.2.0.genrs
+fetch formation-v3.genrs     5be2a38e5ebd22924d03be1e7a12504f6ddd730fa5e3942a141ae5612bcccda7 \
+  https://modelscope.cn/models/HarcoChen/ark-field/resolve/d331c965cda172627dac0396209c4c3c4def14b2/placement/v3_1_2/formation-v3.genrs
 
 echo "3/4 数据"
 python3 - "$W" <<'P'
