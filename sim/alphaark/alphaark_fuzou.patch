@@ -1,0 +1,50 @@
+diff --git a/engine/src/econ/cands.rs b/engine/src/econ/cands.rs
+index 229b38a..4a1b344 100644
+--- a/engine/src/econ/cands.rs
++++ b/engine/src/econ/cands.rs
+@@ -479,7 +479,7 @@ impl<'d> Game<'d> {
+         }
+         for src in &fielded {
+             let lk = match &gn.traits[src.id as usize].link { Some(l) => l.clone(), None => continue };
+-            if no_link() || ex.linked.contains(&src.uid) { continue; }
++            if (no_link() && crate::env::wide_net()) || ex.linked.contains(&src.uid) { continue; }
+             for tgt in &fielded {
+                 if tgt.uid == src.uid || self.econ_links.iter().find(|x| x.0 == src.uid).map(|x| x.1) == Some(tgt.uid) { continue; }
+                 if let Link::Cap { bonds: Some(bs), .. } = &lk { if !d.ch(tgt.id).bond_names.iter().any(|b| bs.contains(b)) { continue; } }
+diff --git a/engine/src/econ/tokens.rs b/engine/src/econ/tokens.rs
+index c2d2521..aacd64f 100644
+--- a/engine/src/econ/tokens.rs
++++ b/engine/src/econ/tokens.rs
+@@ -373,7 +373,7 @@ impl<'d> Game<'d> {
+             let (count, active, tier, layers) = s.map(|s| (s.count, s.active, s.tier as f64, s.layers)).unwrap_or((0.0, false, 0.0, 0.0));
+             let th: Vec<f64> = bid.map(|b| d.bond(b).thresholds.clone()).unwrap_or_default();
+             let next = th.iter().copied().find(|&x| count < x);
+-            let fv = [count / 6.0, if active { 1.0 } else { 0.0 }, tier / 2.0, layer_in(layers, layer_full()),
++            let fv = [count / 6.0, if active { 1.0 } else { 0.0 }, tier / 2.0, layer_in(layers, layer_full() && crate::env::wide_net()),
+                 if bid.map(|b| off.contains(&b)).unwrap_or(false) { 1.0 } else { 0.0 }, if tot[i] != 0.0 { live[i] / tot[i] } else { 0.0 },
+                 th.first().copied().unwrap_or(0.0) / 6.0, next.map(|x| (x - count) / 6.0).unwrap_or(0.0), if next.is_none() && !th.is_empty() { 1.0 } else { 0.0 },
+                 if s.is_none() { 1.0 } else { 0.0 }, 1.0];
+diff --git a/engine/src/env.rs b/engine/src/env.rs
+index 0b19395..ca2b804 100644
+--- a/engine/src/env.rs
++++ b/engine/src/env.rs
+@@ -29,6 +29,7 @@ impl Shared {
+         let gains = Gains::load(&d);
+         let is_attn = net.map(crate::econ::attn::AttnNet::is_attn).unwrap_or(false);
+         let attn = if is_attn { net.map(crate::econ::attn::AttnNet::load) } else { None };
++        if let Some(a) = &attn { MAIN_WIDE.store(a.has_lay() || a.has_swap(), std::sync::atomic::Ordering::Relaxed); }
+         if let Some(a) = &attn { if a.dyn_w != crate::econ::cands::dyn_w() { panic!("{}: the attention net reads {} dyn features, the candidates carry {} (ECON_MORPHFEAT)", net.unwrap(), a.dyn_w, crate::econ::cands::dyn_w()); } }
+         // ECON_INFER_SOCK: the forward goes to the GPU server (crate::econ::remote); the CPU copy stays for the core-group values
+         if let Some(a) = &attn { crate::econ::remote::init(net.unwrap(), a.dyn_w); }
+@@ -172,6 +173,11 @@ thread_local! {
+ /// decisions. With one set, the forward stays on the CPU (no ECON_INFER_SOCK batcher: it serves the main net only).
+ pub fn set_net_override(n: Option<std::sync::Arc<crate::econ::attn::AttnNet>>) { NET_OV.with(|c| *c.borrow_mut() = n); }
+ pub fn net_override() -> Option<std::sync::Arc<crate::econ::attn::AttnNet>> { NET_OV.with(|c| c.borrow().clone()) }
++/// whether `Shared::attn` has the layer-plan or swap inputs (econ-v0.4.0 on), set when it is loaded
++static MAIN_WIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++/// the same for the net that decides on this thread. ECON_LAYER_FULL and ECON_NO_LINK are for such nets: a seat on an older net
++/// (ECON_COOP_NETS, ECON_COOP_POOL) keeps the inputs that one was trained with
++pub fn wide_net() -> bool { NET_OV.with(|c| c.borrow().as_ref().map(|n| n.has_lay() || n.has_swap())).unwrap_or_else(|| MAIN_WIDE.load(std::sync::atomic::Ordering::Relaxed)) }
+ thread_local! {
+     /// 联合模拟 ECON_COOP_POOL_EPS (crate::coop): the acting seat's probability of a uniformly random candidate in place of its net's
+     static RAND_EPS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };

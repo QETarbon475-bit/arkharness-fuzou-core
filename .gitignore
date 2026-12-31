@@ -1,0 +1,4 @@
+# setup.sh 下载和编译的东西，以及跑出来的对局
+sim/work/
+sim/alphaark/work/
+__pycache__/

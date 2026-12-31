@@ -1,0 +1,3 @@
+# 脚本和补丁在 Windows 上也要保持 LF
+*.sh text eol=lf
+*.patch text eol=lf
